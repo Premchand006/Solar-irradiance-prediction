@@ -24,6 +24,18 @@ def test_location_is_recovered_from_irradiance(tmp_path, lat, lon, utc_offset):
     assert estimate.location.longitude == pytest.approx(lon - 15 * utc_offset, abs=0.75)
 
 
+def test_location_from_hourly_samples(tmp_path):
+    df = make_synthetic_dataset(
+        "2020-01-01", 365, latitude=40.0, longitude=-105.0, utc_offset=-7.0, seed=3
+    )
+    path = tmp_path / "hourly.csv"
+    df.iloc[::4].to_csv(path, index=False)
+    estimate = infer_location(load_dataset(path))
+    assert estimate is not None
+    assert estimate.location.latitude == pytest.approx(40.0, abs=1.5)
+    assert estimate.location.longitude == pytest.approx(0.0, abs=0.75)
+
+
 def test_too_little_data_returns_none(tmp_path):
     path = tmp_path / "short.csv"
     make_synthetic_dataset("2020-01-01", 10).to_csv(path, index=False)

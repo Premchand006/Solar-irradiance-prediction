@@ -70,9 +70,10 @@ def run_pipeline(config: PipelineConfig) -> dict[str, Any]:
             location_info = {
                 "source": "inferred",
                 **asdict(location),
-                "envelope_correlation": estimate.correlation,
+                "daylength_fit_rmse_minutes": round(estimate.daylength_rmse_minutes, 2),
+                "daylight_elevation_threshold_deg": estimate.elevation_threshold_deg,
                 "n_days": estimate.n_days,
-                "solar_noon_spread_minutes": estimate.noon_spread_minutes,
+                "solar_noon_spread_minutes": round(estimate.noon_spread_minutes, 2),
                 "note": "longitude is apparent (UTC offset 0); "
                 "true longitude = apparent + 15 x time-zone offset",
             }

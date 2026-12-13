@@ -1,20 +1,26 @@
-"""Infer the site location from the measured irradiance itself.
+"""Infer the site's solar time and latitude from the measured irradiance itself.
 
-Solar features only need solar time and latitude, and both are written into
-a long GHI record:
+Solar-geometry features only need two things, and both are written into a
+long GHI record:
 
-* **Solar time.** The midpoint of the first and last daylight readings of
-  each day is solar noon in clock time. After the equation-of-time
-  correction it fixes ``4·longitude − 60·utc_offset``. Longitude and UTC
-  offset cannot be told apart from irradiance alone, but every pair with the
-  same combination gives *identical* solar geometry. The estimate is
-  therefore an "apparent longitude" with ``utc_offset = 0``. If the time zone
-  is known, ``longitude = apparent_longitude + 15·utc_offset``.
-* **Latitude.** The seasonal swing of solar elevation sets how clear-sky GHI
-  varies through the year. Latitude is chosen to maximise the agreement
-  between the upper envelope of measured GHI and clear-sky GHI.
+* **Solar time.** The irradiance-weighted time centroid of each day,
+  sum(t·GHI) / sum(GHI), is solar noon in clock time. For a day that is
+  symmetric about noon this holds at any sampling rate. After the
+  equation-of-time correction it fixes ``4·longitude − 60·utc_offset``.
+  Longitude and UTC offset cannot be separated from irradiance, but every
+  pair with the same combination gives *identical* solar geometry. The
+  estimate is therefore reported as an "apparent longitude" with
+  ``utc_offset = 0``. It also absorbs any timestamp convention of the data
+  (for example interval-start labels), which is what the features need.
+* **Latitude.** Day length follows from latitude and solar declination,
+  and is nearly independent of cloud and aerosol. The number of daylight
+  readings per day is fitted against the astronomical day length for a
+  grid of latitudes and of the sun-elevation threshold at which readings
+  exceed ``DAYLIGHT_THRESHOLD``. With coarse (e.g. hourly) sampling each
+  day is quantised, but sunrise drifts through the year, so the mean is
+  unbiased.
 
-The estimate is accepted only when the fit is good; otherwise ``None`` is
+The estimate is accepted only when the fit is good. Otherwise ``None`` is
 returned and the pipeline trains without solar-geometry features.
 """
 
@@ -28,76 +34,106 @@ import pandas as pd
 
 from solar_irradiance.config import Location
 from solar_irradiance.data import TARGET, TIMESTAMP
-from solar_irradiance.solar import clear_sky_ghi, cos_solar_zenith
 
 logger = logging.getLogger(__name__)
 
 DAYLIGHT_THRESHOLD = 5.0  # W/m²; readings above this count as daylight
-MIN_DAYS = 30
-MIN_CORRELATION = 0.9
+MIN_DAYS = 60
+MAX_DAYLENGTH_RMSE_MINUTES = 30.0
+MAX_NOON_SPREAD_MINUTES = 30.0
 
 
 @dataclass(frozen=True)
 class LocationEstimate:
     location: Location
-    correlation: float
+    daylength_rmse_minutes: float
+    elevation_threshold_deg: float
     n_days: int
     noon_spread_minutes: float
 
     def describe(self) -> str:
         loc = self.location
         return (
-            f"latitude {loc.latitude:.2f}°, apparent longitude {loc.longitude:.2f}° "
-            f"(UTC offset 0; true longitude = apparent + 15 × time-zone offset), "
-            f"envelope correlation {self.correlation:.3f}, {self.n_days} days, "
-            f"solar-noon spread ±{self.noon_spread_minutes:.1f} min"
+            f"latitude {loc.latitude:.1f} deg, apparent longitude {loc.longitude:.2f} deg "
+            f"(UTC offset 0; true longitude = apparent + 15 x time-zone offset); "
+            f"monthly day-length fit RMSE {self.daylength_rmse_minutes:.1f} min, "
+            f"{self.n_days} days, solar-noon spread +/-{self.noon_spread_minutes:.1f} min"
         )
 
 
-def _equation_of_time_minutes(dates: pd.DatetimeIndex) -> np.ndarray:
+def _gamma(dates: pd.DatetimeIndex) -> np.ndarray:
     days = np.where(dates.is_leap_year, 366.0, 365.0)
-    gamma = 2.0 * np.pi / days * (dates.dayofyear.to_numpy() - 1)
+    return 2.0 * np.pi / days * (dates.dayofyear.to_numpy() - 1)
+
+
+def _equation_of_time_minutes(dates: pd.DatetimeIndex) -> np.ndarray:
+    g = _gamma(dates)
     return 229.18 * (
         0.000075
-        + 0.001868 * np.cos(gamma)
-        - 0.032077 * np.sin(gamma)
-        - 0.014615 * np.cos(2 * gamma)
-        - 0.040849 * np.sin(2 * gamma)
+        + 0.001868 * np.cos(g)
+        - 0.032077 * np.sin(g)
+        - 0.014615 * np.cos(2 * g)
+        - 0.040849 * np.sin(2 * g)
     )
 
 
-def _apparent_longitude(ts: pd.Series, ghi: np.ndarray) -> tuple[float, float, int]:
-    """Median apparent longitude from the daily solar-noon midpoint."""
+def _declination(dates: pd.DatetimeIndex) -> np.ndarray:
+    g = _gamma(dates)
+    return (
+        0.006918
+        - 0.399912 * np.cos(g)
+        + 0.070257 * np.sin(g)
+        - 0.006758 * np.cos(2 * g)
+        + 0.000907 * np.sin(2 * g)
+        - 0.002697 * np.cos(3 * g)
+        + 0.00148 * np.sin(3 * g)
+    )
+
+
+def _daily_table(ts: pd.Series, ghi: np.ndarray) -> pd.DataFrame:
+    """Per complete day: weighted noon centroid and hours with daylight readings."""
     hours = (ts.dt.hour + ts.dt.minute / 60.0 + ts.dt.second / 3600.0).to_numpy()
-    frame = pd.DataFrame(
-        {"date": ts.dt.normalize().to_numpy(), "h": hours, "day": ghi > DAYLIGHT_THRESHOLD}
-    )
-    lit = frame[frame["day"]]
-    per_day = lit.groupby("date")["h"].agg(["min", "max", "size"])
-    # keep days whose daylight is one contiguous, plausible block
-    span = per_day["max"] - per_day["min"]
-    per_day = per_day[(span > 6) & (span < 18)]
-    if len(per_day) < MIN_DAYS:
-        raise ValueError(f"only {len(per_day)} usable days to locate solar noon")
-    noon_clock = (per_day["min"] + per_day["max"]) / 2.0
-    eot = _equation_of_time_minutes(pd.DatetimeIndex(per_day.index))
-    lon = (60.0 * (12.0 - noon_clock.to_numpy()) - eot) / 4.0
-    median = float(np.median(lon))
-    mad_minutes = float(np.median(np.abs(lon - median))) * 4.0
-    return median, mad_minutes, len(per_day)
-
-
-def _envelope(ts: pd.Series, ghi: np.ndarray, quantile: float = 0.95) -> pd.DataFrame:
-    """High quantile of GHI per (week, time-of-day) slot: the clear-sky envelope."""
+    step_hours = float(np.median(np.diff(ts.to_numpy()) / np.timedelta64(1, "h")))
+    weight = np.clip(ghi, 0.0, None)
     frame = pd.DataFrame(
         {
-            "week": ts.dt.isocalendar().week.to_numpy().clip(1, 52),
-            "slot": (ts.dt.hour * 60 + ts.dt.minute).to_numpy(),
-            "ghi": ghi,
+            "date": ts.dt.normalize().to_numpy(),
+            "w": weight,
+            "wh": weight * hours,
+            "lit": ghi > DAYLIGHT_THRESHOLD,
         }
     )
-    env = frame.groupby(["week", "slot"])["ghi"].quantile(quantile).reset_index()
-    return env[env["ghi"] > DAYLIGHT_THRESHOLD]
+    per_day = frame.groupby("date").agg(
+        w=("w", "sum"), wh=("wh", "sum"), n_lit=("lit", "sum"), n=("lit", "size")
+    )
+    expected = round(24.0 / step_hours)
+    lit_fraction = per_day["n_lit"] / per_day["n"]
+    per_day = per_day[(per_day["n"] == expected) & (lit_fraction > 0.2) & (lit_fraction < 0.8)]
+    return per_day.assign(
+        noon=per_day["wh"] / per_day["w"], lit_hours=per_day["n_lit"] * step_hours
+    )
+
+
+def _fit_latitude(per_day: pd.DataFrame) -> tuple[float, float, float]:
+    """Grid-fit latitude and elevation threshold to monthly mean day length."""
+    dates = pd.DatetimeIndex(per_day.index)
+    monthly = (
+        per_day.assign(decl=_declination(dates))
+        .groupby([dates.year, dates.month])[["lit_hours", "decl"]]
+        .mean()
+    )
+    observed = monthly["lit_hours"].to_numpy()
+    decl = monthly["decl"].to_numpy()
+
+    lats = np.deg2rad(np.arange(-66.0, 66.01, 0.1))[:, None, None]
+    thresholds = np.deg2rad(np.arange(-1.0, 12.01, 0.25))[None, :, None]
+    d = decl[None, None, :]
+    cos_h = (np.sin(thresholds) - np.sin(lats) * np.sin(d)) / (np.cos(lats) * np.cos(d))
+    day_length = 2.0 * np.rad2deg(np.arccos(np.clip(cos_h, -1.0, 1.0))) / 15.0
+    mse = ((day_length - observed[None, None, :]) ** 2).mean(axis=2)
+    i, j = np.unravel_index(int(np.argmin(mse)), mse.shape)
+    rmse_minutes = float(np.sqrt(mse[i, j])) * 60.0
+    return float(np.rad2deg(lats[i, 0, 0])), float(np.rad2deg(thresholds[0, j, 0])), rmse_minutes
 
 
 def infer_location(df: pd.DataFrame) -> LocationEstimate | None:
@@ -106,37 +142,22 @@ def infer_location(df: pd.DataFrame) -> LocationEstimate | None:
         logger.warning("cannot infer location: timestamp or GHI column missing")
         return None
     ts = pd.Series(pd.to_datetime(df[TIMESTAMP])).reset_index(drop=True)
-    ghi = df[TARGET].to_numpy(float)
-    try:
-        lon, spread, n_days = _apparent_longitude(ts, ghi)
-    except ValueError as exc:
-        logger.warning("cannot infer location: %s", exc)
+    per_day = _daily_table(ts, df[TARGET].to_numpy(float))
+    if len(per_day) < MIN_DAYS:
+        logger.warning("cannot infer location: only %d usable days", len(per_day))
         return None
 
-    env = _envelope(ts, ghi)
-    # representative timestamps for each (ISO week, slot): mid-week day of a non-leap year
-    base = pd.Timestamp("2019-01-03")  # a Thursday in ISO week 1
-    env_ts = (
-        base
-        + pd.to_timedelta((env["week"].to_numpy() - 1) * 7, unit="D")
-        + pd.to_timedelta(env["slot"].to_numpy(), unit="min")
+    eot = _equation_of_time_minutes(pd.DatetimeIndex(per_day.index))
+    lon_per_day = (60.0 * (12.0 - per_day["noon"].to_numpy()) - eot) / 4.0
+    lon = float(np.median(lon_per_day))
+    spread = float(np.median(np.abs(lon_per_day - lon))) * 4.0
+
+    lat, threshold, rmse = _fit_latitude(per_day)
+    estimate = LocationEstimate(
+        Location(round(lat, 1), round(lon, 2), 0.0), rmse, threshold, len(per_day), spread
     )
-    observed = env["ghi"].to_numpy()
-
-    def score(lat: float) -> float:
-        model = clear_sky_ghi(cos_solar_zenith(env_ts, lat, lon, 0.0))
-        return float(np.corrcoef(observed, model)[0, 1])
-
-    coarse = np.arange(-66.0, 66.01, 2.0)
-    best = coarse[int(np.argmax([score(v) for v in coarse]))]
-    fine = np.arange(max(best - 2.0, -66.0), min(best + 2.0, 66.0) + 1e-9, 0.1)
-    scores = [score(v) for v in fine]
-    lat = float(fine[int(np.argmax(scores))])
-    corr = float(max(scores))
-
-    estimate = LocationEstimate(Location(round(lat, 2), round(lon, 2), 0.0), corr, n_days, spread)
-    if corr < MIN_CORRELATION:
-        logger.warning("location fit rejected (%s)", estimate.describe())
+    if rmse > MAX_DAYLENGTH_RMSE_MINUTES or spread > MAX_NOON_SPREAD_MINUTES:
+        logger.warning("location fit rejected: %s", estimate.describe())
         return None
     logger.info("inferred site location: %s", estimate.describe())
     return estimate
