@@ -6,6 +6,7 @@ import argparse
 import json
 import logging
 import sys
+from datetime import date
 from pathlib import Path
 
 import matplotlib
@@ -88,6 +89,28 @@ def _add_synthetic_parser(sub: argparse._SubParsersAction) -> None:
     p.add_argument("--seed", type=int, default=0)
 
 
+def _add_download_parser(sub: argparse._SubParsersAction) -> None:
+    p = sub.add_parser(
+        "download", help="download a train/test pair from Open-Meteo (ERA5 + CAMS, hourly)"
+    )
+    p.add_argument("--latitude", type=float, default=27.54, help="default: Bhadla Solar Park")
+    p.add_argument("--longitude", type=float, default=71.92)
+    p.add_argument(
+        "--timezone",
+        default="Asia/Kolkata",
+        help="IANA zone without daylight saving, for local standard time",
+    )
+    p.add_argument("--start", type=date.fromisoformat, default=date(2022, 9, 1))
+    p.add_argument(
+        "--split",
+        type=date.fromisoformat,
+        default=date(2025, 9, 1),
+        help="first day of the test period",
+    )
+    p.add_argument("--end", type=date.fromisoformat, default=date(2026, 8, 31))
+    p.add_argument("--output-dir", type=Path, default=Path("data/open_meteo"))
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="solar-irradiance", description=__doc__)
     parser.add_argument("-v", "--verbose", action="store_true")
@@ -95,6 +118,7 @@ def build_parser() -> argparse.ArgumentParser:
     _add_train_parser(sub)
     _add_predict_parser(sub)
     _add_synthetic_parser(sub)
+    _add_download_parser(sub)
     return parser
 
 
@@ -176,6 +200,25 @@ def _make_synthetic(args: argparse.Namespace) -> None:
     print(f"wrote {len(train)} train and {len(test)} test rows to {args.output_dir}")
 
 
+def _download(args: argparse.Namespace) -> None:
+    import pandas as pd
+
+    from solar_irradiance.download import download_open_meteo
+
+    if not args.start < args.split <= args.end:
+        raise SystemExit("need --start < --split <= --end")
+    data = download_open_meteo(args.latitude, args.longitude, args.start, args.end, args.timezone)
+    when = pd.to_datetime(data[["year", "month", "day"]])
+    is_test = (when >= pd.Timestamp(args.split)).to_numpy()
+    args.output_dir.mkdir(parents=True, exist_ok=True)
+    data[~is_test].to_csv(args.output_dir / "train.csv", index=False, encoding="utf-8")
+    data[is_test].to_csv(args.output_dir / "test.csv", index=False, encoding="utf-8")
+    print(
+        f"wrote {int((~is_test).sum())} train and {int(is_test.sum())} test rows "
+        f"to {args.output_dir}"
+    )
+
+
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     logging.basicConfig(
@@ -183,7 +226,12 @@ def main(argv: list[str] | None = None) -> int:
         format="%(asctime)s %(levelname)-7s %(name)s: %(message)s",
         datefmt="%H:%M:%S",
     )
-    handlers = {"train": _train, "predict": _predict, "make-synthetic": _make_synthetic}
+    handlers = {
+        "train": _train,
+        "predict": _predict,
+        "make-synthetic": _make_synthetic,
+        "download": _download,
+    }
     handlers[args.command](args)
     return 0
 
