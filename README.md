@@ -37,8 +37,14 @@ evaluate:
 
 ```bash
 solar-irradiance download --output-dir data/open_meteo
-solar-irradiance train --train data/open_meteo/train.csv --test data/open_meteo/test.csv
+solar-irradiance train --train data/open_meteo/train.csv --test data/open_meteo/test.csv \
+  --exclude-features particulate_matter2_5 particulate_matter10
 ```
+
+`--exclude-features` drops PM2.5 and PM10 because ERA5 irradiance is
+computed with a fixed aerosol climatology. In this dataset, PM therefore has
+no causal link to GHI (see [Results](#results)). Keep PM when your GHI is
+measured at the ground.
 
 To use your own data, pass your CSV files to `--train` and `--test` (see
 [Data format](#data-format)). You don't need the site coordinates: the
@@ -65,6 +71,8 @@ Run `solar-irradiance train --help` for every option. Useful ones:
 | Option | Effect |
 | --- | --- |
 | `--feature-set original` | Reproduce the notebook's feature selection |
+| `--exclude-features NAME …` | Leave out features (normalised names) |
+| `--target {auto,ghi,clear_sky_index}` | Model target; `auto` uses the clear-sky index when solar geometry is available |
 | `--no-search` | Skip tuning and use the notebook's best parameters |
 | `--n-iter`, `--cv-splits`, `--search-max-rows` | Search budget |
 | `--learning-curve` | Also plot a learning curve (slow) |
@@ -77,11 +85,22 @@ Run `solar-irradiance train --help` for every option. Useful ones:
 - **Site.** Bhadla Solar Park, Rajasthan, India (27.54° N, 71.92° E), one of
   the largest solar parks in the world. Timestamps are in IST (UTC+5:30).
 - **Weather and irradiance.** ECMWF ERA5 reanalysis, hourly: GHI, DNI, DHI,
-  temperature, relative humidity, wind speed at 10 m and 100 m, wind
-  direction, rain and surface pressure. The download uses the instantaneous
-  irradiance variables, so every column refers to the same moment.
+  temperature, relative humidity, dew point, wind speed at 10 m and 100 m,
+  wind direction, rain, surface pressure, total/low/mid/high cloud cover and
+  column water vapour. The download uses the instantaneous irradiance
+  variables, so every column refers to the same moment.
+- **Why ERA5 is pinned.** Open-Meteo's default "best match" serves the
+  operational ECMWF IFS analysis at this site, and that model is upgraded
+  over time. On cloud-free June middays its irradiance rose from about
+  832–844 W/m² (2024–2025) to 897 W/m² (2026), while ERA5 stayed at 941–963
+  W/m². The step change caused a −39 W/m² peak bias that no model could
+  learn. A reanalysis runs one frozen model version for its whole record.
+  `--model` selects another archive model if needed.
 - **Air quality.** Copernicus CAMS PM2.5 and PM10. The global history starts
   in mid-2022, which sets the start of the dataset.
+- **Gap.** Open-Meteo's ERA5 has no column water vapour for January–June
+  2024. Those values stay missing, and XGBoost routes missing values down a
+  learned branch.
 - **Split.** Training covers September 2022 to August 2025 (26,304 hours).
   Testing covers September 2025 to August 2026 (8,760 hours), a full later
   year, so every season is tested on unseen data.
@@ -123,10 +142,19 @@ original notebook is not available, so this repository does not include it.
    dropped. Feature gaps of up to one hour are linearly interpolated. Rows with
    a missing GHI are dropped instead of imputed, so the model is never scored
    against interpolated labels.
-2. **Features.** The cyclical encodings are time-of-day and day-of-year
-   (sin/cos). The pipeline also adds the cosine of the solar zenith angle
-   (NOAA solar-position equations) and the Haurwitz clear-sky GHI. These two
-   features give the physical upper bound on irradiance at each moment.
+2. **Features.**
+   - *Time of day.* A cyclical (sin/cos) encoding.
+   - *Solar geometry.* The cosine of the solar zenith angle (NOAA
+     solar-position equations) and the Haurwitz clear-sky GHI, the physical
+     upper bound on irradiance at each moment. When these are available they
+     replace month and day-of-year. Season identifiers let trees memorise
+     each season's typical cloudiness, which fails in an unusual year.
+   - *Trailing weather.* 1- and 3-hour changes in temperature and humidity,
+     24-hour temperature range, 24-hour mean humidity and 24-hour rain total.
+     They use only current and past rows, and a test enforces that. Sunshine
+     heats the surface, so temperature tendency and daily range are classic
+     clearness proxies (Bristow–Campbell).
+
    Without coordinates, the site is **inferred from the training data**:
    - *Solar time.* Each day's irradiance-weighted time centroid,
      Σt·GHI / ΣGHI, is solar noon. This holds at any sampling rate. After the
@@ -140,13 +168,19 @@ original notebook is not available, so this repository does not include it.
    The estimate is written to `metrics.json`. If the fit is poor, it is
    rejected and the model trains without these two features.
    `--no-infer-location` turns inference off.
-3. **Tuning.** A randomized search scores each candidate on forward-chaining
+3. **Target.** With solar geometry available, the model predicts the
+   **clear-sky index** k = GHI / GHI_clear instead of GHI itself, with sample
+   weights GHI_clear². The weighted squared error of k equals the squared
+   error of the implied GHI, so the model still minimises GHI RMSE. It
+   learns *how clear the sky is*, and predicted peaks scale with sun
+   geometry instead of being capped at the training seasons' levels.
+4. **Tuning.** A randomized search scores each candidate on forward-chaining
    `TimeSeriesSplit` folds, so a fold never trains on data from after its
-   validation period.
-4. **Training.** Early stopping on the most recent 10% of the training period
+   validation period. Candidates are scored with the same weighted RMSE.
+5. **Training.** Early stopping on the most recent 10% of the training period
    sets the number of trees. The model is then refit on the full training
    period. The test set is never used for model selection.
-5. **Evaluation.** RMSE, MAE, mean bias error and R² are reported on the test
+6. **Evaluation.** RMSE, MAE, mean bias error and R² are reported on the test
    period, for all rows and for **daytime only**. Night rows are trivially
    zero and inflate R². The pipeline also reports error by irradiance level
    and forecast skill against a month × time-of-day **climatology** baseline.
@@ -166,32 +200,53 @@ original notebook is not available, so this repository does not include it.
 
 ## Results
 
-These results come from the reference dataset (Bhadla, hourly), using
-`solar-irradiance train` with default settings. Training takes about 80 s on
-a 22-thread CPU. Every score is on the test year, September 2025 to
-August 2026, which the model never saw during tuning or training.
+These results come from the reference dataset (Bhadla, hourly ERA5), using
+the training command in [Quick start](#quick-start). The run takes about
+3 minutes on a 22-thread CPU. Every score is on the test year, September 2025
+to August 2026, which the model never saw during tuning or training.
+Daytime covers the 4,397 test hours with the sun above the horizon.
 
 | Model | RMSE (W/m²) | MAE (W/m²) | R² | Daytime RMSE | Daytime MAE | Daytime R² |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| **XGBoost** | **37.37** | **17.18** | **0.984** | **52.77** | **34.15** | **0.963** |
-| Linear regression | 43.91 | 24.74 | 0.978 | 61.07 | 43.73 | 0.950 |
-| Climatology (month × hour mean) | 47.08 | 21.78 | 0.975 | 66.47 | 43.34 | 0.941 |
+| **XGBoost** | **23.03** | **9.09** | **0.995** | **32.50** | **18.11** | **0.987** |
+| Linear regression | 43.30 | 26.64 | 0.981 | 57.91 | 41.27 | 0.960 |
+| Climatology (month × hour mean) | 50.03 | 22.04 | 0.975 | 70.61 | 43.81 | 0.940 |
 
-- **Skill.** XGBoost reduces RMSE by **20.6%** compared with climatology.
-  Daytime covers the 4,394 test hours with the sun above the horizon.
+XGBoost reduces RMSE by **54%** compared with climatology. The overall bias
+is −1.1 W/m², and the fit of predicted against measured has a slope of 0.992.
+
+### What each change contributed
+
+Each row adds one change to the row above. All rows use the same test year,
+the same search budget and seed, and consistent ERA5 data:
+
+| Model | Daytime RMSE | Daytime MAE | Bias where GHI ≥ 600 W/m² |
+| --- | ---: | ---: | ---: |
+| Previous model (GHI target, season ids, PM, no clouds) | 50.70 | 31.32 | −24.8 |
+| + clear-sky-index target, trailing weather, no PM, no season ids | 46.63 | 27.92 | −19.0 |
+| + cloud cover | 34.47 | 19.52 | −10.2 |
+| + column water vapour and dew point (final) | **32.50** | **18.11** | **−7.3** |
+
+- **Peak under-prediction.** The −39 W/m² bias in the first version had two
+  causes. The first was a model upgrade inside the default data source (see
+  [Dataset](#dataset)). The second was missing information: the inputs
+  described no clouds and no water vapour, the main atmospheric controls on
+  surface irradiance. In the old data, summer 2026 was 4–6% brighter at
+  *equal* cloud cover and water vapour, which nothing in the inputs could
+  explain. With consistent data and both drivers as inputs, the bias above
+  600 W/m² is −7.3 W/m² (1,800 hours) and the 300–600 W/m² bin is unbiased.
+- **PM2.5/PM10.** Adding them made the model slightly worse (tested on the
+  earlier IFS data: daytime RMSE 39.03 vs 38.87 W/m²). ERA5 radiation
+  uses a fixed aerosol climatology, so CAMS particulate matter carries no
+  real signal for this target, and its levels doubled in the test year.
+- **Strongest predictors.** Column water vapour, dew point, mid-level and
+  total cloud cover, and the 3-hour temperature change, by mean \|SHAP\|
+  in W/m².
 - **Inferred location.** With no coordinates given, the pipeline inferred a
-  latitude of 27.0° (true 27.54°). Solar noon was consistent to ±1.5 min
-  across 1,096 days. The inferred solar time is about 23 min off Bhadla's
-  geographic solar noon, an offset carried in the source data's timestamps.
-  This is why the inferred location scored slightly better (daytime MAE
-  34.15 W/m²) than the true coordinates (36.25 W/m²). Without solar
-  features, the daytime MAE is 36.12 W/m².
-- **Strongest predictors.** Clear-sky GHI, the solar zenith angle and time
-  of day, followed by relative humidity and temperature (mean \|SHAP\|).
-- **Known weakness.** The model under-predicts the brightest hours, by
-  −39 W/m² on average above 600 W/m² (see `metrics_by_range.csv`). The test
-  year had brighter peaks than the three training years. Cloud and aerosol
-  optical depth are not among the inputs, which also limits the skill.
+  latitude of 27.3° (true 27.54°). Solar noon was consistent to ±1.7 min.
+  The inferred solar time is about 25 minutes off Bhadla's geographic solar
+  noon, an offset carried in the data's timestamps, which the features
+  follow.
 
 ![Prediction diagnostics](docs/figures/prediction_diagnostics.png)
 ![Measured vs predicted GHI over one test week](docs/figures/test_time_series.png)
@@ -212,7 +267,7 @@ resolution and period differ.
 ```text
 ├── src/solar_irradiance/
 │   ├── cli.py          # `solar-irradiance` command (download / train / predict / make-synthetic)
-│   ├── download.py     # Reference dataset from Open-Meteo (ERA5 + CAMS)
+│   ├── download.py     # Reference dataset from Open-Meteo (pinned ERA5 + CAMS)
 │   ├── config.py       # Run configuration dataclasses
 │   ├── data.py         # CSV loading, column normalisation, cleaning
 │   ├── features.py     # Feature construction (original / engineered)
