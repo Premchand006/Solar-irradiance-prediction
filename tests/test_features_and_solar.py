@@ -6,7 +6,13 @@ import pytest
 
 from solar_irradiance.config import Location
 from solar_irradiance.data import LEAKY_COLUMNS, TARGET, load_dataset
-from solar_irradiance.features import CLEAR_SKY, COS_ZENITH, align_features, build_features
+from solar_irradiance.features import (
+    CLEAR_SKY,
+    COS_ZENITH,
+    align_features,
+    build_features,
+    trailing_weather_features,
+)
 from solar_irradiance.solar import clear_sky_ghi, cos_solar_zenith
 
 
@@ -47,12 +53,45 @@ def test_original_feature_set_matches_notebook_selection(train_df):
     assert "hour" in X.columns
 
 
-def test_engineered_features_add_cyclical_and_solar_terms(train_df):
+def test_solar_geometry_replaces_season_identifiers(train_df):
     X = build_features(train_df, "engineered", Location(20.0, 78.0, 5.5))
-    for col in ("time_of_day_sin", "day_of_year_cos", COS_ZENITH, CLEAR_SKY):
+    for col in ("time_of_day_sin", COS_ZENITH, CLEAR_SKY, "temp_range_24h"):
         assert col in X.columns
-    assert "year" not in X.columns
+    for col in ("year", "month", "day_of_year_sin", "day_of_year_cos"):
+        assert col not in X.columns
     assert (X.dtypes == "float32").all()
+
+
+def test_without_location_day_of_year_is_kept(train_df):
+    X = build_features(train_df, "engineered")
+    assert {"day_of_year_sin", "day_of_year_cos"} <= set(X.columns)
+    assert COS_ZENITH not in X.columns
+
+
+def test_exclude_removes_named_features(train_df):
+    X = build_features(train_df, "engineered", exclude=("particulate_matter10",))
+    assert "particulate_matter10" not in X.columns
+
+
+def test_trailing_features_never_look_ahead(train_df):
+    """Changing the future must not change any feature of the past."""
+    cut = len(train_df) // 2
+    future_changed = train_df.copy()
+    future_changed.loc[cut:, "ambient_temperature"] += 25.0
+    future_changed.loc[cut:, "relative_humidity"] -= 20.0
+    a = trailing_weather_features(train_df).iloc[:cut]
+    b = trailing_weather_features(future_changed).iloc[:cut]
+    pd.testing.assert_frame_equal(a, b)
+
+
+def test_trailing_temperature_change_matches_lag(train_df):
+    out = trailing_weather_features(train_df)
+    temp = train_df["ambient_temperature"].to_numpy()
+    # 15-minute data: one hour is four rows back
+    np.testing.assert_allclose(
+        out["temp_change_1h"].to_numpy()[4:], temp[4:] - temp[:-4], rtol=1e-5
+    )
+    assert np.isnan(out["temp_change_1h"].iloc[0])
 
 
 def test_feature_order_is_deterministic(train_df):

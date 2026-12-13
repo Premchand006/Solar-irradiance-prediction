@@ -21,6 +21,14 @@ _ORIGINAL_EXCLUDED = ("minute", "month")
 # Raw calendar fields replaced by cyclical encodings in the engineered set.
 # ``year`` is dropped because trees cannot extrapolate it to unseen test years.
 _ENGINEERED_EXCLUDED = ("year", "day", "minute")
+# Season identifiers. When solar geometry is available it already encodes the
+# season physically; the identifiers then let trees memorise each season's
+# typical cloudiness, which fails in an unusual year.
+_SEASON_IDENTIFIERS = ("month", "day_of_year_sin", "day_of_year_cos", "month_sin", "month_cos")
+
+TEMPERATURE = "ambient_temperature"
+HUMIDITY = "relative_humidity"
+PRECIPITATION = "liquid_precipitation"
 
 
 def _cyclical(values: np.ndarray, period: float) -> tuple[np.ndarray, np.ndarray]:
@@ -28,16 +36,50 @@ def _cyclical(values: np.ndarray, period: float) -> tuple[np.ndarray, np.ndarray
     return np.sin(angle), np.cos(angle)
 
 
+def trailing_weather_features(df: pd.DataFrame) -> pd.DataFrame:
+    """Weather history from the current and *past* rows only (no look-ahead).
+
+    Sunshine heats the surface: temperature tendency and the daily
+    temperature range are classic proxies for clearness (Bristow-Campbell).
+    Windows are in clock time, so they work for any sampling interval.
+    """
+    out = pd.DataFrame(index=df.index)
+    if TIMESTAMP not in df.columns:
+        return out
+    indexed = df.set_index(TIMESTAMP)
+
+    def change(col: str, hours: int) -> np.ndarray:
+        series = indexed[col]
+        past = series.shift(freq=pd.Timedelta(hours=hours)).reindex(indexed.index)
+        return (series - past).to_numpy()
+
+    for col, short in ((TEMPERATURE, "temp"), (HUMIDITY, "rh")):
+        if col in indexed.columns:
+            out[f"{short}_change_1h"] = change(col, 1)
+            out[f"{short}_change_3h"] = change(col, 3)
+    if TEMPERATURE in indexed.columns:
+        window = indexed[TEMPERATURE].rolling("24h")
+        out["temp_range_24h"] = (window.max() - window.min()).to_numpy()
+    if HUMIDITY in indexed.columns:
+        out["rh_mean_24h"] = indexed[HUMIDITY].rolling("24h").mean().to_numpy()
+    if PRECIPITATION in indexed.columns:
+        out["rain_sum_24h"] = indexed[PRECIPITATION].rolling("24h").sum().to_numpy()
+    return out
+
+
 def build_features(
     df: pd.DataFrame,
     feature_set: FeatureSet = "engineered",
     location: Location | None = None,
+    exclude: tuple[str, ...] = (),
 ) -> pd.DataFrame:
     """Return the model input matrix for a cleaned dataset.
 
     ``original`` reproduces the notebook's feature selection. ``engineered``
-    adds cyclical time-of-day / day-of-year encodings and, when a ``location``
-    is given and timestamps exist, solar geometry and clear-sky GHI.
+    adds cyclical time-of-day encodings and trailing weather history. With a
+    ``location`` it adds solar geometry and clear-sky GHI, which replace the
+    season identifiers; without one, a cyclical day-of-year is used.
+    ``exclude`` removes further (normalised) column names.
     """
     drop = [TARGET, TIMESTAMP, *LEAKY_COLUMNS]
     out = df.drop(columns=[c for c in drop if c in df.columns])
@@ -68,8 +110,17 @@ def build_features(
             )
             out[COS_ZENITH] = cosz
             out[CLEAR_SKY] = clear_sky_ghi(cosz)
+            out = out.drop(columns=[c for c in _SEASON_IDENTIFIERS if c in out.columns])
 
+        trailing = trailing_weather_features(df)
+        for col in trailing.columns:
+            out[col] = trailing[col].to_numpy()
         out = out.drop(columns=[c for c in _ENGINEERED_EXCLUDED if c in out.columns])
+
+    unknown = [c for c in exclude if c not in out.columns]
+    if unknown:
+        logger.warning("exclude: no such feature(s) %s", unknown)
+    out = out.drop(columns=[c for c in exclude if c in out.columns])
 
     non_numeric = out.select_dtypes(exclude="number").columns.tolist()
     if non_numeric:
