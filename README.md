@@ -4,8 +4,8 @@
 ![Python](https://img.shields.io/badge/python-3.10%20%7C%203.11%20%7C%203.12-blue)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 
-Predict **Global Horizontal Irradiance (GHI, W/m²)** from 15-minute weather and
-air-quality measurements: temperature, humidity, wind, precipitation and
+Predict **Global Horizontal Irradiance (GHI, W/m²)** from 15-minute or hourly
+weather and air-quality data: temperature, humidity, wind, precipitation and
 particulate matter (PM2.5/PM10). The project is a reproducible Python package
 with a command-line interface. It trains a gradient-boosted tree model
 (XGBoost), validates it on chronological folds, compares it against
@@ -15,6 +15,7 @@ diagnostic plots and a reusable model.
 ## Contents
 
 - [Quick start](#quick-start)
+- [Dataset](#dataset)
 - [Data format](#data-format)
 - [Method](#method)
 - [Results](#results)
@@ -31,18 +32,18 @@ python -m venv .venv && source .venv/bin/activate   # Windows: .venv\Scripts\act
 pip install -e ".[dev]"
 ```
 
-Train and evaluate on your data:
+Download the reference dataset (about 3 minutes, no API key), then train and
+evaluate:
 
 ```bash
-solar-irradiance train \
-  --train data/15_min_solar_data_preprocessed.csv \
-  --test  data/test_preprocessed.csv \
-  --output-dir artifacts
+solar-irradiance download --output-dir data/open_meteo
+solar-irradiance train --train data/open_meteo/train.csv --test data/open_meteo/test.csv
 ```
 
-You don't need the site coordinates. The pipeline infers them from the
-measured irradiance (see [Method](#method)). If you know them, pass
-`--latitude`, `--longitude` and `--utc-offset` to use them instead.
+To use your own data, pass your CSV files to `--train` and `--test` (see
+[Data format](#data-format)). You don't need the site coordinates: the
+pipeline infers them from the irradiance (see [Method](#method)). If you know
+them, pass `--latitude`, `--longitude` and `--utc-offset` to use them instead.
 
 Predict with a trained model:
 
@@ -68,10 +69,39 @@ Run `solar-irradiance train --help` for every option. Useful ones:
 | `--n-iter`, `--cv-splits`, `--search-max-rows` | Search budget |
 | `--learning-curve` | Also plot a learning curve (slow) |
 
+## Dataset
+
+`solar-irradiance download` builds the reference dataset from
+[Open-Meteo](https://open-meteo.com/). It is free and needs no API key.
+
+- **Site.** Bhadla Solar Park, Rajasthan, India (27.54° N, 71.92° E), one of
+  the largest solar parks in the world. Timestamps are in IST (UTC+5:30).
+- **Weather and irradiance.** ECMWF ERA5 reanalysis, hourly: GHI, DNI, DHI,
+  temperature, relative humidity, wind speed at 10 m and 100 m, wind
+  direction, rain and surface pressure. The download uses the instantaneous
+  irradiance variables, so every column refers to the same moment.
+- **Air quality.** Copernicus CAMS PM2.5 and PM10. The global history starts
+  in mid-2022, which sets the start of the dataset.
+- **Split.** Training covers September 2022 to August 2025 (26,304 hours).
+  Testing covers September 2025 to August 2026 (8,760 hours), a full later
+  year, so every season is tested on unseen data.
+
+The column names follow the original project's schema, so the same pipeline
+reads both. ERA5 irradiance is modelled, not measured at the ground: scores
+describe how well GHI is recovered from the other variables. They are not a
+validation against a pyranometer. Use `--latitude`, `--longitude`, `--start`,
+`--split` and `--end` to build the same dataset for another site or period.
+
+Data by [Open-Meteo](https://open-meteo.com/) under
+[CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). It contains
+modified Copernicus Climate Change Service (ERA5) and Copernicus Atmosphere
+Monitoring Service (CAMS) information. The data files are not committed;
+`download` regenerates them.
+
 ## Data format
 
 The pipeline reads two CSV files, a training period and a **later** test
-period, with one row per 15-minute interval. Column names may carry units in
+period, with one row per time step (15 minutes or 1 hour). Column names may carry units in
 parentheses. They are normalised to snake_case, so
 `GlobalHorizontalIrradiance(GHI)(W/m²)` becomes `global_horizontal_irradiance`.
 The normalisation also works when the unit symbols were damaged by encoding
@@ -84,8 +114,8 @@ The normalisation also works when the unit symbols were damaged by encoding
 | `DirectNormalIrradiance(DNI)`, `DiffuseHorizontalIrradiance(DIF)` | Excluded: components of GHI (leakage) |
 | Any other numeric column | Feature (temperature, humidity, wind, precipitation, PM2.5, PM10, …) |
 
-The original dataset is not redistributed in this repository. Put your files in
-`data/`, which git ignores.
+Put your own files in `data/`, which git ignores. The dataset used by the
+original notebook is not available, so this repository does not include it.
 
 ## Method
 
@@ -98,12 +128,14 @@ The original dataset is not redistributed in this repository. Put your files in
    (NOAA solar-position equations) and the Haurwitz clear-sky GHI. These two
    features give the physical upper bound on irradiance at each moment.
    Without coordinates, the site is **inferred from the training data**:
-   - *Longitude.* The midpoint of each day's first and last daylight
-     readings is solar noon. After the equation-of-time correction it gives
-     the solar-time offset, reported as an apparent longitude with UTC
-     offset 0. Longitude and time zone can't be separated from irradiance,
-     but they give identical solar geometry.
-   - *Latitude.* It is fitted to the seasonal envelope of measured GHI.
+   - *Solar time.* Each day's irradiance-weighted time centroid,
+     Σt·GHI / ΣGHI, is solar noon. This holds at any sampling rate. After the
+     equation-of-time correction it gives the solar-time offset, reported as
+     an apparent longitude with UTC offset 0. Longitude and time zone can't be
+     separated from irradiance, but they give identical solar geometry. The
+     estimate also absorbs the data's timestamp convention.
+   - *Latitude.* It is fitted to the seasonal change in day length (hours
+     with GHI above 5 W/m²), which barely depends on cloud or haze.
 
    The estimate is written to `metrics.json`. If the fit is poor, it is
    rejected and the model trains without these two features.
@@ -134,27 +166,53 @@ The original dataset is not redistributed in this repository. Put your files in
 
 ## Results
 
-Results from the original notebook run (651,552 training rows and 43,872 test
-rows, notebook feature set, no solar-geometry features):
+These results come from the reference dataset (Bhadla, hourly), using
+`solar-irradiance train` with default settings. Training takes about 80 s on
+a 22-thread CPU. Every score is on the test year, September 2025 to
+August 2026, which the model never saw during tuning or training.
 
-| Model | Test RMSE (W/m²) | Test MAE (W/m²) | Test R² |
-| --- | ---: | ---: | ---: |
-| Linear regression | — | — | 0.34 |
-| XGBoost | 75.73 | 39.40 | 0.943 |
+| Model | RMSE (W/m²) | MAE (W/m²) | R² | Daytime RMSE | Daytime MAE | Daytime R² |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| **XGBoost** | **37.37** | **17.18** | **0.984** | **52.77** | **34.15** | **0.963** |
+| Linear regression | 43.91 | 24.74 | 0.978 | 61.07 | 43.73 | 0.950 |
+| Climatology (month × hour mean) | 47.08 | 21.78 | 0.975 | 66.47 | 43.34 | 0.941 |
 
-The hour of day and precipitation were the strongest predictors. That run
-reported a cross-validated RMSE of 73.72 ± 0.39 W/m², but it used shuffled
-K-fold on time-series data, so treat that figure as optimistic. The test-set
-numbers above are the reliable ones. To regenerate the comparable figures,
-including daytime-only metrics and the climatology skill score, run
-`solar-irradiance train` with `--feature-set original` (or with the default
-engineered features).
+- **Skill.** XGBoost reduces RMSE by **20.6%** compared with climatology.
+  Daytime covers the 4,394 test hours with the sun above the horizon.
+- **Inferred location.** With no coordinates given, the pipeline inferred a
+  latitude of 27.0° (true 27.54°). Solar noon was consistent to ±1.5 min
+  across 1,096 days. The inferred solar time is about 23 min off Bhadla's
+  geographic solar noon, an offset carried in the source data's timestamps.
+  This is why the inferred location scored slightly better (daytime MAE
+  34.15 W/m²) than the true coordinates (36.25 W/m²). Without solar
+  features, the daytime MAE is 36.12 W/m².
+- **Strongest predictors.** Clear-sky GHI, the solar zenith angle and time
+  of day, followed by relative humidity and temperature (mean \|SHAP\|).
+- **Known weakness.** The model under-predicts the brightest hours, by
+  −39 W/m² on average above 600 W/m² (see `metrics_by_range.csv`). The test
+  year had brighter peaks than the three training years. Cloud and aerosol
+  optical depth are not among the inputs, which also limits the skill.
+
+![Prediction diagnostics](docs/figures/prediction_diagnostics.png)
+![Measured vs predicted GHI over one test week](docs/figures/test_time_series.png)
+![Feature importance](docs/figures/feature_importance.png)
+
+### Original notebook
+
+The original notebook used a 15-minute dataset that is no longer available
+(651,552 training and 43,872 test rows). It reported a test RMSE of
+75.73 W/m², a test MAE of 39.40 W/m² and a test R² of 0.943, with a
+linear-regression R² of 0.34. Its cross-validated RMSE of 73.72 W/m² came
+from shuffled K-fold on time-series data, so it is optimistic. These numbers
+can't be compared directly with the table above, because the site,
+resolution and period differ.
 
 ## Project structure
 
 ```text
 ├── src/solar_irradiance/
-│   ├── cli.py          # `solar-irradiance` command (train / predict / make-synthetic)
+│   ├── cli.py          # `solar-irradiance` command (download / train / predict / make-synthetic)
+│   ├── download.py     # Reference dataset from Open-Meteo (ERA5 + CAMS)
 │   ├── config.py       # Run configuration dataclasses
 │   ├── data.py         # CSV loading, column normalisation, cleaning
 │   ├── features.py     # Feature construction (original / engineered)
@@ -166,6 +224,7 @@ engineered features).
 │   ├── pipeline.py     # End-to-end run and model persistence
 │   └── synthetic.py    # Synthetic dataset for tests and demos
 ├── tests/              # pytest suite (runs on synthetic data)
+├── docs/figures/       # Figures from the reference run
 ├── notebooks/original_analysis.ipynb   # Original exploratory notebook, with outputs
 ├── pyproject.toml
 └── requirements.txt
