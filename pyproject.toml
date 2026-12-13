@@ -8,6 +8,7 @@ version = "1.0.0"
 description = "Predict Global Horizontal Irradiance (GHI) from weather and air-quality data with XGBoost."
 readme = "README.md"
 requires-python = ">=3.10"
+license = { file = "LICENSE" }
 authors = [{ name = "Prem Chand" }]
 keywords = [
     "solar-irradiance",
@@ -20,6 +21,7 @@ keywords = [
     "regression",
 ]
 classifiers = [
+    "License :: OSI Approved :: MIT License",
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3.11",

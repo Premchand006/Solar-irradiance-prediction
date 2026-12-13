@@ -2,6 +2,7 @@
 
 [![CI](https://github.com/Premchand006/Solar-irradiance-prediction/actions/workflows/ci.yml/badge.svg)](https://github.com/Premchand006/Solar-irradiance-prediction/actions/workflows/ci.yml)
 ![Python](https://img.shields.io/badge/python-3.10%20%7C%203.11%20%7C%203.12-blue)
+[![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 
 Predict **Global Horizontal Irradiance (GHI, W/m²)** from 15-minute weather and
 air-quality measurements: temperature, humidity, wind, precipitation and
@@ -19,6 +20,7 @@ diagnostic plots and a reusable model.
 - [Results](#results)
 - [Project structure](#project-structure)
 - [Changes from the original notebook](#changes-from-the-original-notebook)
+- [License](#license)
 
 ## Quick start
 
@@ -29,17 +31,18 @@ python -m venv .venv && source .venv/bin/activate   # Windows: .venv\Scripts\act
 pip install -e ".[dev]"
 ```
 
-Train and evaluate on your data. Pass the site coordinates, replacing the
-placeholders, to enable the solar-geometry features. Leave out the three
-location options to train without them.
+Train and evaluate on your data:
 
 ```bash
 solar-irradiance train \
   --train data/15_min_solar_data_preprocessed.csv \
   --test  data/test_preprocessed.csv \
-  --latitude <LAT> --longitude <LON> --utc-offset <HOURS_FROM_UTC> \
   --output-dir artifacts
 ```
+
+You don't need the site coordinates. The pipeline infers them from the
+measured irradiance (see [Method](#method)). If you know them, pass
+`--latitude`, `--longitude` and `--utc-offset` to use them instead.
 
 Predict with a trained model:
 
@@ -91,10 +94,20 @@ The original dataset is not redistributed in this repository. Put your files in
    a missing GHI are dropped instead of imputed, so the model is never scored
    against interpolated labels.
 2. **Features.** The cyclical encodings are time-of-day and day-of-year
-   (sin/cos). If coordinates are given, the pipeline adds the cosine of the
-   solar zenith angle (NOAA solar-position equations) and the Haurwitz
-   clear-sky GHI. These two features give the physical upper bound on
-   irradiance at each moment.
+   (sin/cos). The pipeline also adds the cosine of the solar zenith angle
+   (NOAA solar-position equations) and the Haurwitz clear-sky GHI. These two
+   features give the physical upper bound on irradiance at each moment.
+   Without coordinates, the site is **inferred from the training data**:
+   - *Longitude.* The midpoint of each day's first and last daylight
+     readings is solar noon. After the equation-of-time correction it gives
+     the solar-time offset, reported as an apparent longitude with UTC
+     offset 0. Longitude and time zone can't be separated from irradiance,
+     but they give identical solar geometry.
+   - *Latitude.* It is fitted to the seasonal envelope of measured GHI.
+
+   The estimate is written to `metrics.json`. If the fit is poor, it is
+   rejected and the model trains without these two features.
+   `--no-infer-location` turns inference off.
 3. **Tuning.** A randomized search scores each candidate on forward-chaining
    `TimeSeriesSplit` folds, so a fold never trains on data from after its
    validation period.
@@ -146,6 +159,7 @@ engineered features).
 │   ├── data.py         # CSV loading, column normalisation, cleaning
 │   ├── features.py     # Feature construction (original / engineered)
 │   ├── solar.py        # Solar zenith angle and clear-sky GHI
+│   ├── location.py     # Infer site latitude / solar time from GHI
 │   ├── model.py        # Search, early stopping, baselines
 │   ├── evaluation.py   # Metrics, daytime mask, error by irradiance level
 │   ├── plots.py        # Diagnostic figures
@@ -182,3 +196,7 @@ problems in it:
   SHAP values come from XGBoost's built-in TreeSHAP.
 - **Portability.** Hard-coded absolute Windows paths are replaced by CLI
   arguments.
+
+## License
+
+Released under the [MIT License](LICENSE).
