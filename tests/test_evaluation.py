@@ -10,7 +10,7 @@ from solar_irradiance.evaluation import (
     regression_metrics,
     skill_score,
 )
-from solar_irradiance.model import ClimatologyBaseline
+from solar_irradiance.model import ClimatologyBaseline, clear_sky_index_target, weighted_rmse
 
 
 def test_regression_metrics_known_values():
@@ -45,3 +45,18 @@ def test_climatology_baseline_uses_slot_means_and_fallback():
     pred = model.predict(pd.DataFrame({"month": [1, 2], "hour": [12, 12]}))
     assert pred[0] == pytest.approx(500.0)
     assert pred[1] == pytest.approx(y.mean())  # unseen slot
+
+
+def test_clear_sky_index_weighting_equals_ghi_error():
+    rng = np.random.default_rng(0)
+    cs = rng.uniform(50, 1000, 500)
+    ghi = cs * rng.uniform(0.2, 1.0, 500)
+    k, w = clear_sky_index_target(ghi, cs)
+    k_pred = k + rng.normal(0, 0.05, 500)
+    ghi_rmse = np.sqrt(np.mean((k_pred * cs - ghi) ** 2))
+    assert weighted_rmse(k_pred - k, w) == pytest.approx(ghi_rmse)
+
+
+def test_clear_sky_index_is_zero_below_floor():
+    k, _ = clear_sky_index_target(np.array([5.0, 500.0]), np.array([10.0, 1000.0]))
+    assert k.tolist() == [0.0, 0.5]

@@ -9,10 +9,11 @@ from typing import Any
 import numpy as np
 import pandas as pd
 import xgboost as xgb
+from joblib import Parallel, delayed
 from scipy.stats import loguniform, randint, uniform
 from sklearn.impute import SimpleImputer
 from sklearn.linear_model import LinearRegression
-from sklearn.model_selection import RandomizedSearchCV, TimeSeriesSplit
+from sklearn.model_selection import ParameterSampler, TimeSeriesSplit
 from sklearn.pipeline import Pipeline, make_pipeline
 from sklearn.preprocessing import StandardScaler
 
@@ -41,12 +42,17 @@ def make_xgb(random_state: int = 42, n_jobs: int = -1, **params: Any) -> xgb.XGB
     )
 
 
-def _strided(X: pd.DataFrame, y: pd.Series, max_rows: int) -> tuple[pd.DataFrame, pd.Series]:
-    """Evenly thin the data while preserving chronological order."""
-    if len(X) <= max_rows:
-        return X, y
-    step = int(np.ceil(len(X) / max_rows))
-    return X.iloc[::step], y.iloc[::step]
+def _strided(n_rows: int, max_rows: int) -> np.ndarray:
+    """Evenly thinned row positions, chronological order preserved."""
+    step = max(1, int(np.ceil(n_rows / max_rows)))
+    return np.arange(0, n_rows, step)
+
+
+def weighted_rmse(err: np.ndarray, weight: np.ndarray | None) -> float:
+    """sqrt(mean(w * err²)). With w = clear-sky² and a clear-sky-index target
+    this is exactly the RMSE of the implied GHI."""
+    sq = err**2 if weight is None else weight * err**2
+    return float(np.sqrt(np.mean(sq)))
 
 
 @dataclass
@@ -55,6 +61,25 @@ class SearchResult:
     best_cv_rmse: float
     cv_rmse_std: float
     n_rows: int
+
+
+def _cv_candidate(
+    params: dict[str, Any],
+    X: pd.DataFrame,
+    y: np.ndarray,
+    w: np.ndarray | None,
+    splits: list[tuple[np.ndarray, np.ndarray]],
+    random_state: int,
+) -> tuple[float, float]:
+    scores = []
+    for train_idx, val_idx in splits:
+        model = make_xgb(random_state=random_state, n_jobs=1, **params)
+        model.fit(
+            X.iloc[train_idx], y[train_idx], sample_weight=None if w is None else w[train_idx]
+        )
+        err = model.predict(X.iloc[val_idx]) - y[val_idx]
+        scores.append(weighted_rmse(err, None if w is None else w[val_idx]))
+    return float(np.mean(scores)), float(np.std(scores))
 
 
 def tune_hyperparameters(
@@ -66,33 +91,33 @@ def tune_hyperparameters(
     max_rows: int,
     n_jobs: int,
     random_state: int,
+    sample_weight: np.ndarray | None = None,
 ) -> SearchResult:
-    """Randomized search scored by RMSE on forward-chaining time-series folds.
+    """Randomized search scored by (weighted) RMSE on forward-chaining folds.
 
     Each candidate is fitted single-threaded and candidates run in parallel,
     which avoids the thread oversubscription of nesting two ``n_jobs=-1``.
     """
-    X_s, y_s = _strided(X, y, max_rows)
-    search = RandomizedSearchCV(
-        estimator=make_xgb(random_state=random_state, n_jobs=1),
-        param_distributions=PARAM_DISTRIBUTIONS,
-        n_iter=n_iter,
-        scoring="neg_root_mean_squared_error",
-        cv=TimeSeriesSplit(n_splits=n_splits),
-        n_jobs=n_jobs,
-        random_state=random_state,
-        refit=False,
-    )
+    rows = _strided(len(X), max_rows)
+    X_s = X.iloc[rows]
+    y_s = np.asarray(y, dtype=float)[rows]
+    w_s = None if sample_weight is None else np.asarray(sample_weight, dtype=float)[rows]
+    splits = list(TimeSeriesSplit(n_splits=n_splits).split(X_s))
+    candidates = [
+        {k: (v.item() if hasattr(v, "item") else v) for k, v in c.items()}
+        for c in ParameterSampler(PARAM_DISTRIBUTIONS, n_iter, random_state=random_state)
+    ]
     logger.info(
         "hyperparameter search: %d candidates x %d folds on %d rows", n_iter, n_splits, len(X_s)
     )
-    search.fit(X_s, y_s)
-    best = search.best_index_
-    params = {k: (v.item() if hasattr(v, "item") else v) for k, v in search.best_params_.items()}
+    results = Parallel(n_jobs=n_jobs)(
+        delayed(_cv_candidate)(c, X_s, y_s, w_s, splits, random_state) for c in candidates
+    )
+    best = int(np.argmin([mean for mean, _ in results]))
     return SearchResult(
-        best_params=params,
-        best_cv_rmse=float(-search.cv_results_["mean_test_score"][best]),
-        cv_rmse_std=float(search.cv_results_["std_test_score"][best]),
+        best_params=candidates[best],
+        best_cv_rmse=results[best][0],
+        cv_rmse_std=results[best][1],
         n_rows=len(X_s),
     )
 
@@ -114,6 +139,7 @@ def fit_final_model(
     early_stopping_rounds: int,
     max_estimators: int,
     random_state: int,
+    sample_weight: np.ndarray | None = None,
 ) -> FitResult:
     """Pick the number of trees by early stopping on the most recent slice of
     the training data, then refit on all training rows with that many trees.
@@ -121,9 +147,9 @@ def fit_final_model(
     The test set is never used for model selection.
     """
     params = {k: v for k, v in params.items() if k != "n_estimators"}
+    y_arr = np.asarray(y, dtype=float)
+    w = None if sample_weight is None else np.asarray(sample_weight, dtype=float)
     split = int(len(X) * (1.0 - validation_fraction))
-    X_fit, X_val = X.iloc[:split], X.iloc[split:]
-    y_fit, y_val = y.iloc[:split], y.iloc[split:]
 
     probe = make_xgb(
         random_state=random_state,
@@ -132,22 +158,58 @@ def fit_final_model(
         eval_metric="rmse",
         **params,
     )
-    probe.fit(X_fit, y_fit, eval_set=[(X_val, y_val)], verbose=False)
+    probe.fit(
+        X.iloc[:split],
+        y_arr[:split],
+        sample_weight=None if w is None else w[:split],
+        eval_set=[(X.iloc[split:], y_arr[split:])],
+        sample_weight_eval_set=None if w is None else [w[split:]],
+        verbose=False,
+    )
     best_iteration = int(probe.best_iteration)
-    validation_rmse = float(probe.best_score)
+    err = probe.predict(X.iloc[split:], iteration_range=(0, best_iteration + 1)) - y_arr[split:]
+    validation_rmse = weighted_rmse(err, None if w is None else w[split:])
     logger.info(
         "early stopping: best iteration %d, validation RMSE %.3f", best_iteration, validation_rmse
     )
 
     final_params = {**params, "n_estimators": best_iteration + 1}
     model = make_xgb(random_state=random_state, **final_params)
-    model.fit(X, y, verbose=False)
+    model.fit(X, y_arr, sample_weight=w, verbose=False)
     return FitResult(model, final_params, best_iteration, validation_rmse)
 
 
-def predict_ghi(model: xgb.XGBRegressor, X: pd.DataFrame) -> np.ndarray:
-    """Predict GHI, clipped at zero (irradiance cannot be negative)."""
-    return np.clip(model.predict(X), 0.0, None)
+# Below this clear-sky GHI (W/m²) the clear-sky index is ill-defined (sun near
+# the horizon); such rows get a near-zero weight anyway.
+CLEAR_SKY_FLOOR = 20.0
+
+
+def clear_sky_index_target(y: np.ndarray, clear_sky: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Clear-sky index target k = GHI / GHI_clear and weights GHI_clear².
+
+    With these weights the weighted squared error of k equals the squared
+    error of the implied GHI, so the model still minimises GHI RMSE. It
+    learns *how clear the sky is* instead of absolute seasonal levels, and
+    predicted peaks scale with solar geometry.
+    """
+    y = np.asarray(y, dtype=float)
+    cs = np.asarray(clear_sky, dtype=float)
+    k = np.where(cs > CLEAR_SKY_FLOOR, y / np.maximum(cs, CLEAR_SKY_FLOOR), 0.0)
+    return k, cs**2
+
+
+def predict_ghi(
+    model: xgb.XGBRegressor, X: pd.DataFrame, clear_sky: np.ndarray | None = None
+) -> np.ndarray:
+    """Predict GHI, clipped at zero (irradiance cannot be negative).
+
+    Pass ``clear_sky`` for a model trained on the clear-sky index.
+    """
+    raw = model.predict(X)
+    if clear_sky is not None:
+        cs = np.asarray(clear_sky, dtype=float)
+        raw = np.where(cs > 0, raw * cs, 0.0)
+    return np.clip(raw, 0.0, None)
 
 
 def linear_baseline() -> Pipeline:
