@@ -29,3 +29,18 @@ def test_download_builds_original_schema_across_year_boundary(monkeypatch):
     assert {"particulate_matter2_5", "wind_speed100m", "liquid_precipitation"} <= set(
         cleaned.columns
     )
+
+
+def test_archive_requests_are_pinned_to_era5(monkeypatch):
+    seen: list[tuple[str, dict[str, str]]] = []
+
+    def recording(url, params, retries=4):
+        seen.append((url, params))
+        return _fake_get_json(url, params, retries)
+
+    monkeypatch.setattr(download, "_get_json", recording)
+    download.download_open_meteo(27.5, 71.9, date(2024, 1, 1), date(2024, 1, 1))
+    archive = [p for u, p in seen if u == download.ARCHIVE_URL]
+    air = [p for u, p in seen if u == download.AIR_QUALITY_URL]
+    assert archive and all(p["models"] == "era5" for p in archive)
+    assert air and all("models" not in p for p in air)
