@@ -7,6 +7,8 @@ from pathlib import Path
 from typing import Any, Literal
 
 FeatureSet = Literal["engineered", "original"]
+# auto: clear-sky index when solar geometry is available, else GHI
+Target = Literal["auto", "ghi", "clear_sky_index"]
 
 # Best parameters found by the randomized search in the original notebook
 # (reg_lambda=5, reg_alpha=0, n_estimators=200, max_depth=8, learning_rate=0.05).
@@ -58,6 +60,8 @@ class PipelineConfig:
     feature_set: FeatureSet = "engineered"
     location: Location | None = None
     infer_location: bool = True
+    target: Target = "auto"
+    exclude_features: tuple[str, ...] = ()
     random_state: int = 42
     max_interpolation_gap: int = 4
     validation_fraction: float = 0.1
@@ -70,6 +74,8 @@ class PipelineConfig:
     def __post_init__(self) -> None:
         if self.feature_set not in ("engineered", "original"):
             raise ValueError(f"unknown feature_set: {self.feature_set!r}")
+        if self.target not in ("auto", "ghi", "clear_sky_index"):
+            raise ValueError(f"unknown target: {self.target!r}")
         if not 0.0 < self.validation_fraction < 0.5:
             raise ValueError("validation_fraction must be in (0, 0.5)")
         if self.max_interpolation_gap < 0:

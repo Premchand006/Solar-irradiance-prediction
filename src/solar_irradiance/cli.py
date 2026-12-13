@@ -58,6 +58,19 @@ def _add_train_parser(sub: argparse._SubParsersAction) -> None:
         help="evenly thin training rows for the search (order preserved)",
     )
     srch.add_argument("--n-jobs", type=int, default=-1)
+    p.add_argument(
+        "--target",
+        choices=("auto", "ghi", "clear_sky_index"),
+        default="auto",
+        help="auto: clear-sky index when solar geometry is available (default)",
+    )
+    p.add_argument(
+        "--exclude-features",
+        nargs="+",
+        default=[],
+        metavar="NAME",
+        help="normalised feature names to leave out, e.g. particulate_matter2_5",
+    )
     p.add_argument("--early-stopping-rounds", type=int, default=50)
     p.add_argument("--validation-fraction", type=float, default=0.1)
     p.add_argument(
@@ -109,6 +122,11 @@ def _add_download_parser(sub: argparse._SubParsersAction) -> None:
     )
     p.add_argument("--end", type=date.fromisoformat, default=date(2026, 8, 31))
     p.add_argument("--output-dir", type=Path, default=Path("data/open_meteo"))
+    p.add_argument(
+        "--model",
+        default="era5",
+        help="Open-Meteo archive model; keep a reanalysis (era5) for a time-consistent record",
+    )
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -140,6 +158,8 @@ def _train(args: argparse.Namespace) -> None:
         feature_set=args.feature_set,
         location=_location(args),
         infer_location=not args.no_infer_location,
+        target=args.target,
+        exclude_features=tuple(args.exclude_features),
         random_state=args.seed,
         max_interpolation_gap=args.max_gap,
         validation_fraction=args.validation_fraction,
@@ -207,7 +227,9 @@ def _download(args: argparse.Namespace) -> None:
 
     if not args.start < args.split <= args.end:
         raise SystemExit("need --start < --split <= --end")
-    data = download_open_meteo(args.latitude, args.longitude, args.start, args.end, args.timezone)
+    data = download_open_meteo(
+        args.latitude, args.longitude, args.start, args.end, args.timezone, args.model
+    )
     when = pd.to_datetime(data[["year", "month", "day"]])
     is_test = (when >= pd.Timestamp(args.split)).to_numpy()
     args.output_dir.mkdir(parents=True, exist_ok=True)

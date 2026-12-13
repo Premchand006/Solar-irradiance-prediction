@@ -20,6 +20,7 @@ def trained(synthetic_csvs, tmp_path_factory):
         output_dir=out,
         location=Location(20.0, 78.0, 5.5),
         search=SearchConfig(n_iter=2, n_splits=2, n_jobs=1),
+        exclude_features=("particulate_matter10",),
         early_stopping_rounds=10,
         max_estimators=300,
     )
@@ -107,3 +108,27 @@ def test_cli_requires_both_coordinates(synthetic_csvs, tmp_path):
                 str(tmp_path),
             ]
         )
+
+
+def test_pipeline_records_target_and_exclusions(trained):
+    summary, out = trained
+    meta = json.loads((out / "metadata.json").read_text(encoding="utf-8"))
+    assert meta["target"] == "clear_sky_index"
+    assert meta["exclude_features"] == ["particulate_matter10"]
+    assert "particulate_matter10" not in meta["features"]
+    assert summary["model"]["target"] == "clear_sky_index"
+
+
+def test_ghi_target_still_supported(synthetic_csvs, tmp_path):
+    train, test = synthetic_csvs
+    config = PipelineConfig(
+        train_path=train,
+        test_path=test,
+        output_dir=tmp_path,
+        target="ghi",
+        search=SearchConfig(enabled=False),
+        make_plots=False,
+    )
+    summary = run_pipeline(config)
+    assert summary["model"]["target"] == "ghi"
+    assert summary["metrics"]["xgboost"]["all"]["r2"] > 0.9

@@ -22,22 +22,47 @@ from solar_irradiance.evaluation import (
     regression_metrics,
     skill_score,
 )
-from solar_irradiance.features import COS_ZENITH, align_features, build_features
+from solar_irradiance.features import align_features, build_features
 from solar_irradiance.location import infer_location
 from solar_irradiance.model import (
     ClimatologyBaseline,
+    clear_sky_index_target,
     fit_final_model,
     linear_baseline,
     make_xgb,
     predict_ghi,
     tune_hyperparameters,
 )
+from solar_irradiance.solar import clear_sky_ghi, cos_solar_zenith
 
 logger = logging.getLogger(__name__)
 
 MODEL_FILE = "model.json"
 METADATA_FILE = "metadata.json"
 SHAP_SAMPLE_ROWS = 20_000
+
+
+def _solar_geometry(
+    df: pd.DataFrame, location: Location | None
+) -> tuple[np.ndarray | None, np.ndarray | None]:
+    """cos(zenith) and clear-sky GHI for each row, or (None, None) without a location."""
+    if location is None or TIMESTAMP not in df.columns:
+        return None, None
+    cosz = cos_solar_zenith(
+        df[TIMESTAMP], location.latitude, location.longitude, location.utc_offset
+    )
+    return cosz, clear_sky_ghi(cosz)
+
+
+def _resolve_target(requested: str, clear_sky: np.ndarray | None) -> str:
+    if requested == "auto":
+        return "clear_sky_index" if clear_sky is not None else "ghi"
+    if requested == "clear_sky_index" and clear_sky is None:
+        raise ValueError(
+            "target 'clear_sky_index' needs solar geometry (a known or inferred "
+            "location and timestamps)"
+        )
+    return requested
 
 
 def _evaluate(y: np.ndarray, pred: np.ndarray, day: np.ndarray) -> dict[str, Any]:
@@ -78,23 +103,37 @@ def run_pipeline(config: PipelineConfig) -> dict[str, Any]:
                 "true longitude = apparent + 15 x time-zone offset",
             }
 
-    X_train = build_features(train_df, config.feature_set, location)
+    exclude = tuple(config.exclude_features)
+    X_train = build_features(train_df, config.feature_set, location, exclude)
     feature_names = X_train.columns.tolist()
-    X_test = align_features(feature_names, build_features(test_df, config.feature_set, location))
+    X_test = align_features(
+        feature_names, build_features(test_df, config.feature_set, location, exclude)
+    )
     y_train, y_test = train_df[TARGET], test_df[TARGET]
     logger.info("features (%d): %s", len(feature_names), feature_names)
+
+    _, cs_train = _solar_geometry(train_df, location)
+    cosz_test, cs_test = _solar_geometry(test_df, location)
+    target = _resolve_target(config.target, cs_train)
+    if target == "clear_sky_index":
+        fit_y, fit_w = clear_sky_index_target(y_train.to_numpy(float), cs_train)
+        fit_y = pd.Series(fit_y)
+    else:
+        fit_y, fit_w = y_train, None
+    logger.info("target: %s", target)
 
     # 1. Hyperparameters
     search_summary: dict[str, Any] | None = None
     if config.search.enabled:
         result = tune_hyperparameters(
             X_train,
-            y_train,
+            fit_y,
             n_iter=config.search.n_iter,
             n_splits=config.search.n_splits,
             max_rows=config.search.max_rows,
             n_jobs=config.search.n_jobs,
             random_state=config.random_state,
+            sample_weight=fit_w,
         )
         params = result.best_params
         search_summary = asdict(result)
@@ -110,19 +149,19 @@ def run_pipeline(config: PipelineConfig) -> dict[str, Any]:
     # 2. Final model: early stopping on the latest training slice, refit on all training data
     fit = fit_final_model(
         X_train,
-        y_train,
+        fit_y,
         params,
         validation_fraction=config.validation_fraction,
         early_stopping_rounds=config.early_stopping_rounds,
         max_estimators=config.max_estimators,
         random_state=config.random_state,
+        sample_weight=fit_w,
     )
-    y_pred = predict_ghi(fit.model, X_test)
+    y_pred = predict_ghi(fit.model, X_test, cs_test if target == "clear_sky_index" else None)
 
     # 3. Baselines
     y_true = y_test.to_numpy(float)
-    cosz = X_test[COS_ZENITH].to_numpy() if COS_ZENITH in X_test.columns else None
-    day = daytime_mask(y_true, cosz)
+    day = daytime_mask(y_true, cosz_test)
 
     baselines: dict[str, np.ndarray] = {
         "linear_regression": np.clip(
@@ -147,8 +186,11 @@ def run_pipeline(config: PipelineConfig) -> dict[str, Any]:
     by_range = metrics_by_range(y_true, y_pred)
     by_range.to_csv(out_dir / "metrics_by_range.csv")
 
+    shap_rows = np.random.default_rng(0).permutation(len(X_test))[:SHAP_SAMPLE_ROWS]
     shap_values = plots.shap_importance(
-        fit.model, X_test.sample(min(SHAP_SAMPLE_ROWS, len(X_test)), random_state=0)
+        fit.model,
+        X_test.iloc[shap_rows],
+        cs_test[shap_rows] if target == "clear_sky_index" else None,
     )
 
     # 4. Persist
@@ -156,6 +198,8 @@ def run_pipeline(config: PipelineConfig) -> dict[str, Any]:
     metadata = {
         "features": feature_names,
         "feature_set": config.feature_set,
+        "exclude_features": list(exclude),
+        "target": target,
         "location": asdict(location) if location else None,
         "params": fit.params,
         "best_iteration": fit.best_iteration,
@@ -175,9 +219,11 @@ def run_pipeline(config: PipelineConfig) -> dict[str, Any]:
         "n_test": len(X_test),
         "n_daytime_test": int(day.sum()),
         "location": location_info,
-        "daytime_definition": "cos_zenith > 0" if cosz is not None else "measured GHI > 0",
+        "daytime_definition": "cos_zenith > 0" if cosz_test is not None else "measured GHI > 0",
         "search": search_summary,
-        "model": {k: metadata[k] for k in ("params", "best_iteration", "validation_rmse")},
+        "model": {
+            k: metadata[k] for k in ("target", "params", "best_iteration", "validation_rmse")
+        },
         "metrics": metrics,
         "shap_mean_abs": shap_values.round(4).to_dict(),
     }
@@ -190,7 +236,7 @@ def run_pipeline(config: PipelineConfig) -> dict[str, Any]:
             plots.plot_time_series(
                 test_df[TIMESTAMP], y_true, y_pred, fig_dir / "test_time_series.png"
             )
-        if config.learning_curve:
+        if config.learning_curve and target == "ghi":
             lc_model = make_xgb(random_state=config.random_state, **fit.params)
             plots.plot_learning_curve(lc_model, X_train, y_train, fig_dir / "learning_curve.png")
 
@@ -220,8 +266,11 @@ def predict_file(
     location = Location(**meta["location"]) if meta.get("location") else None
     df = load_dataset(data_path, max_interpolation_gap, require_target=False)
 
-    X = align_features(meta["features"], build_features(df, meta["feature_set"], location))
-    out = pd.DataFrame({"predicted_ghi": predict_ghi(model, X)})
+    exclude = tuple(meta.get("exclude_features", ()))
+    X = align_features(meta["features"], build_features(df, meta["feature_set"], location, exclude))
+    _, clear_sky = _solar_geometry(df, location)
+    use_cs = meta.get("target", "ghi") == "clear_sky_index"
+    out = pd.DataFrame({"predicted_ghi": predict_ghi(model, X, clear_sky if use_cs else None)})
     if TIMESTAMP in df.columns:
         out.insert(0, TIMESTAMP, df[TIMESTAMP].to_numpy())
     if TARGET in df.columns:

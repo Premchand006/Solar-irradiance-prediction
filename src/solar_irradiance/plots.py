@@ -23,10 +23,19 @@ def _save(fig: plt.Figure, path: Path) -> Path:
     return path
 
 
-def shap_importance(model: xgb.XGBRegressor, X: pd.DataFrame) -> pd.Series:
-    """Mean |SHAP| per feature using XGBoost's exact TreeSHAP (``pred_contribs``)."""
-    contribs = model.get_booster().predict(xgb.DMatrix(X), pred_contribs=True)
-    values = np.abs(contribs[:, :-1]).mean(axis=0)  # last column is the bias term
+def shap_importance(
+    model: xgb.XGBRegressor, X: pd.DataFrame, scale: np.ndarray | None = None
+) -> pd.Series:
+    """Mean |SHAP| per feature using XGBoost's exact TreeSHAP (``pred_contribs``).
+
+    For a clear-sky-index model pass ``scale`` = clear-sky GHI per row: the
+    prediction is GHI_clear * sum(contributions), so scaled values are each
+    feature's contribution in W/m².
+    """
+    contribs = model.get_booster().predict(xgb.DMatrix(X), pred_contribs=True)[:, :-1]
+    if scale is not None:  # last column (bias term) was dropped above
+        contribs = contribs * np.asarray(scale, dtype=float)[:, None]
+    values = np.abs(contribs).mean(axis=0)
     return pd.Series(values, index=X.columns).sort_values(ascending=False)
 
 
