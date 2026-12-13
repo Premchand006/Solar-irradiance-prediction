@@ -57,6 +57,7 @@ class PipelineConfig:
     output_dir: Path = Path("artifacts")
     feature_set: FeatureSet = "engineered"
     location: Location | None = None
+    infer_location: bool = True
     random_state: int = 42
     max_interpolation_gap: int = 4
     validation_fraction: float = 0.1

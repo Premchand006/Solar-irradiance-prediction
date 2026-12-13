@@ -26,7 +26,14 @@ def _add_train_parser(sub: argparse._SubParsersAction) -> None:
         default="engineered",
         help="'original' reproduces the notebook's feature selection",
     )
-    loc = p.add_argument_group("site location (enables solar-geometry features)")
+    loc = p.add_argument_group(
+        "site location for solar-geometry features (inferred from the data when omitted)"
+    )
+    loc.add_argument(
+        "--no-infer-location",
+        action="store_true",
+        help="do not infer the location; train without solar-geometry features",
+    )
     loc.add_argument("--latitude", type=float)
     loc.add_argument("--longitude", type=float)
     loc.add_argument(
@@ -108,6 +115,7 @@ def _train(args: argparse.Namespace) -> None:
         output_dir=args.output_dir,
         feature_set=args.feature_set,
         location=_location(args),
+        infer_location=not args.no_infer_location,
         random_state=args.seed,
         max_interpolation_gap=args.max_gap,
         validation_fraction=args.validation_fraction,
@@ -135,6 +143,12 @@ def _train(args: argparse.Namespace) -> None:
     print("\n".join(rows))
     if "skill_vs_climatology" in summary["metrics"]:
         print("skill vs climatology:", json.dumps(summary["metrics"]["skill_vs_climatology"]))
+    if summary.get("location"):
+        loc = summary["location"]
+        print(
+            f"site location ({loc['source']}): lat {loc['latitude']:.2f}, "
+            f"lon {loc['longitude']:.2f}, utc offset {loc['utc_offset']}"
+        )
     print(f"\nartifacts written to {Path(args.output_dir).resolve()}")
 
 

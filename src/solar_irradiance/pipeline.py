@@ -23,6 +23,7 @@ from solar_irradiance.evaluation import (
     skill_score,
 )
 from solar_irradiance.features import COS_ZENITH, align_features, build_features
+from solar_irradiance.location import infer_location
 from solar_irradiance.model import (
     ClimatologyBaseline,
     fit_final_model,
@@ -57,11 +58,28 @@ def run_pipeline(config: PipelineConfig) -> dict[str, Any]:
     train_df = load_dataset(config.train_path, config.max_interpolation_gap)
     test_df = load_dataset(config.test_path, config.max_interpolation_gap)
 
-    X_train = build_features(train_df, config.feature_set, config.location)
-    feature_names = X_train.columns.tolist()
-    X_test = align_features(
-        feature_names, build_features(test_df, config.feature_set, config.location)
+    # Solar-geometry features: use given coordinates, or infer them from training GHI
+    location = config.location
+    location_info: dict[str, Any] | None = (
+        {"source": "given", **asdict(location)} if location else None
     )
+    if location is None and config.infer_location and config.feature_set == "engineered":
+        estimate = infer_location(train_df)
+        if estimate is not None:
+            location = estimate.location
+            location_info = {
+                "source": "inferred",
+                **asdict(location),
+                "envelope_correlation": estimate.correlation,
+                "n_days": estimate.n_days,
+                "solar_noon_spread_minutes": estimate.noon_spread_minutes,
+                "note": "longitude is apparent (UTC offset 0); "
+                "true longitude = apparent + 15 x time-zone offset",
+            }
+
+    X_train = build_features(train_df, config.feature_set, location)
+    feature_names = X_train.columns.tolist()
+    X_test = align_features(feature_names, build_features(test_df, config.feature_set, location))
     y_train, y_test = train_df[TARGET], test_df[TARGET]
     logger.info("features (%d): %s", len(feature_names), feature_names)
 
@@ -137,7 +155,7 @@ def run_pipeline(config: PipelineConfig) -> dict[str, Any]:
     metadata = {
         "features": feature_names,
         "feature_set": config.feature_set,
-        "location": asdict(config.location) if config.location else None,
+        "location": asdict(location) if location else None,
         "params": fit.params,
         "best_iteration": fit.best_iteration,
         "validation_rmse": fit.validation_rmse,
@@ -155,6 +173,7 @@ def run_pipeline(config: PipelineConfig) -> dict[str, Any]:
         "n_train": len(X_train),
         "n_test": len(X_test),
         "n_daytime_test": int(day.sum()),
+        "location": location_info,
         "daytime_definition": "cos_zenith > 0" if cosz is not None else "measured GHI > 0",
         "search": search_summary,
         "model": {k: metadata[k] for k in ("params", "best_iteration", "validation_rmse")},
