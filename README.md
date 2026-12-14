@@ -92,18 +92,22 @@ Run `solar-irradiance train --help` for every option. Useful ones:
 [Open-Meteo](https://open-meteo.com/). It is free and needs no API key.
 
 - **Site.** Bhadla Solar Park, Rajasthan, India (27.54° N, 71.92° E), one of
-  the largest solar parks in the world. Timestamps are in IST (UTC+5:30).
+  the largest solar parks in the world. Timestamps are in IST (UTC+5:30), so
+  hourly values fall at half past each local hour.
 - **Weather and irradiance.** ECMWF ERA5 reanalysis, hourly: GHI, DNI, DHI,
   temperature, relative humidity, dew point, wind speed at 10 m and 100 m,
   wind direction, rain, surface pressure, total/low/mid/high cloud cover and
   column water vapour.
-- **Irradiance timing.** The download uses Open-Meteo's plain hourly
-  irradiance variables. On ERA5 these are centred on their timestamps: each
-  day's GHI centre falls within a minute of computed solar noon. Open-Meteo's
-  `*_instant` variables are derived from them and peak about 25 minutes
-  early in every season, which would put irradiance out of step with the
-  weather columns. Every download measures this alignment and logs a warning
-  when it is off by more than 10 minutes.
+- **Timing.** Every variable is fetched in UTC, where each value belongs to
+  an exact UTC hour, and then stamped with the site's local standard time.
+  Asking Open-Meteo for a half-hour time zone such as IST directly labels
+  every value 30 minutes earlier than the moment it describes. Irradiance uses
+  the `*_instant` variables, which describe the same moment as the weather
+  columns. The plain irradiance variables are means over the preceding hour
+  and peak 30 minutes after solar noon. Every download measures the alignment
+  and logs a warning above 10 minutes. The reference data's GHI peaks 5
+  minutes after computed solar noon, a small lag in Open-Meteo's derived
+  instant values that also appears at four other ERA5 sites.
 - **Why ERA5 is pinned.** Open-Meteo's default "best match" serves the
   operational ECMWF IFS analysis at this site, and that model is upgraded
   over time. On cloud-free June middays its irradiance rose from about
@@ -177,8 +181,15 @@ original notebook is not available, so this repository does not include it.
      an apparent longitude with UTC offset 0. Longitude and time zone can't be
      separated from irradiance, but they give identical solar geometry. The
      estimate also absorbs the data's timestamp convention.
-   - *Latitude.* It is fitted to the seasonal change in day length (hours
-     with GHI above 5 W/m²), which barely depends on cloud or haze.
+   - *Latitude.* When the data has DNI and DHI, the closure
+     GHI = DNI·cos(z) + DHI gives the sun's zenith angle for every sunlit
+     reading. Latitude is then a least-squares fit of those angles, with any
+     time offset of the beam data fitted alongside. On ERA5 data at five
+     sites (Bhadla, Adelaide, Riyadh, Seville, Boulder) this recovers latitude
+     within 0.2°. DNI and DHI are used only for this, never as model features.
+     Without them, latitude is fitted to the seasonal change in day length
+     (hours with GHI above 5 W/m²). With hourly data that is typically good
+     to about 1°.
 
    The estimate is written to `metrics.json`. If the fit is poor, it is
    rejected and the model trains without these two features.
@@ -219,29 +230,29 @@ These results come from the reference dataset (Bhadla, hourly ERA5), using
 the training command in [Quick start](#quick-start). The run takes a few
 minutes. Every score is on the test year, September 2025 to August 2026,
 which the model never saw during tuning or training. Daytime covers the
-4,389 test hours with the sun above the horizon.
+4,394 test hours with the sun above the horizon.
 
 | Model | RMSE (W/m²) | MAE (W/m²) | R² | Daytime RMSE | Daytime MAE | Daytime R² |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| **XGBoost** | **23.39** | **9.66** | **0.995** | **33.01** | **18.97** | **0.987** |
-| Linear regression | 44.39 | 27.46 | 0.980 | 59.81 | 43.26 | 0.956 |
-| Climatology (month × hour mean) | 50.41 | 22.30 | 0.974 | 71.21 | 44.31 | 0.938 |
+| **XGBoost** | **23.06** | **9.05** | **0.995** | **32.55** | **18.05** | **0.987** |
+| Linear regression | 43.40 | 26.73 | 0.981 | 58.03 | 41.40 | 0.960 |
+| Climatology (month × hour mean) | 50.03 | 22.04 | 0.975 | 70.64 | 43.83 | 0.940 |
 
 XGBoost reduces RMSE by **54%** compared with climatology. The overall bias
-is −1.4 W/m², and the fit of predicted against measured has a slope of 0.992.
+is −1.1 W/m², and the fit of predicted against measured has a slope of 0.992.
 
 ### What each change contributed
 
 Each row adds one change to the row above. All rows use the same test year,
 the same search budget and seed, and the same ERA5 download as the results
-above. The final row matches the pipeline run to within 0.05 W/m².
+above. The final row matches the pipeline run to within 0.01 W/m².
 
 | Model | Daytime RMSE | Daytime MAE | Bias where GHI ≥ 600 W/m² |
 | --- | ---: | ---: | ---: |
-| Previous model (GHI target, season ids, PM, no clouds) | 51.71 | 31.76 | −25.2 |
-| + clear-sky-index target, trailing weather, no PM, no season ids | 47.40 | 28.89 | −20.1 |
-| + cloud cover | 34.75 | 20.28 | −10.2 |
-| + column water vapour and dew point (final) | **33.02** | **19.02** | **−7.3** |
+| Previous model (GHI target, season ids, PM, no clouds) | 50.00 | 30.54 | −23.8 |
+| + clear-sky-index target, trailing weather, no PM, no season ids | 46.38 | 27.56 | −18.8 |
+| + cloud cover | 34.38 | 19.47 | −10.1 |
+| + column water vapour and dew point (final) | **32.54** | **18.04** | **−7.3** |
 
 - **Peak under-prediction.** The −39 W/m² bias in the first version had two
   causes. The first was a model upgrade inside the default data source (see
@@ -250,7 +261,7 @@ above. The final row matches the pipeline run to within 0.05 W/m².
   surface irradiance. In the old data, summer 2026 was 4–6% brighter at
   *equal* cloud cover and water vapour, which nothing in the inputs could
   explain. With consistent data and both drivers as inputs, the bias above
-  600 W/m² is −7.3 W/m² (1,815 hours) and the 300–600 W/m² bin is unbiased.
+  600 W/m² is −7.2 W/m² (1,800 hours) and the 300–600 W/m² bin is unbiased.
 - **PM2.5/PM10.** Adding them made the model slightly worse (tested on the
   earlier IFS data: daytime RMSE 39.03 vs 38.87 W/m²). ERA5 radiation
   uses a fixed aerosol climatology, so CAMS particulate matter carries no
@@ -259,9 +270,13 @@ above. The final row matches the pipeline run to within 0.05 W/m².
   total cloud cover, and the 3-hour temperature change, by mean \|SHAP\|
   in W/m².
 - **Inferred location.** With no coordinates given, the pipeline inferred a
-  latitude of 28.1° (true 27.54°) and an apparent longitude of −10.42°.
-  With IST's +5:30 offset, that is 72.08° E (true 71.92° E), or 0.6 minutes
-  of solar time. Solar noon was consistent to ±1.6 min.
+  latitude of 27.47° from the beam/diffuse closure. The true value is 27.54°;
+  the ERA5 grid cell that Open-Meteo serves for the site is centred at 27.50°,
+  and the data can't resolve finer than that. The day-length fallback would
+  have given 27.3°. The apparent longitude of −11.89° corresponds to 70.61° E
+  in IST (true 71.92° E). The 1.3° difference is the 5-minute lag of the
+  instant irradiance described in [Dataset](#dataset), which the solar-time
+  features follow. Solar noon was consistent to ±1.7 min.
 
 ![Prediction diagnostics](docs/figures/prediction_diagnostics.png)
 ![Measured vs predicted GHI over one test week](docs/figures/test_time_series.png)
