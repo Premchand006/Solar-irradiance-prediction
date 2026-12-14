@@ -57,6 +57,15 @@ Predict with a trained model:
 solar-irradiance predict --model-dir artifacts --input new_data.csv --output predictions.csv
 ```
 
+To follow the same run step by step, with plots and an error breakdown by
+month, install the notebook extra and open
+[`notebooks/analysis.ipynb`](notebooks/analysis.ipynb):
+
+```bash
+pip install -e ".[notebook]"
+jupyter lab notebooks/analysis.ipynb
+```
+
 There is no dataset yet? Generate a synthetic one with the same schema to try
 the pipeline. Synthetic scores tell you nothing about real-world accuracy.
 
@@ -280,17 +289,19 @@ resolution and period differ.
 │   └── synthetic.py    # Synthetic dataset for tests and demos
 ├── tests/              # pytest suite (runs on synthetic data)
 ├── docs/figures/       # Figures from the reference run
-├── notebooks/original_analysis.ipynb   # Original exploratory notebook, with outputs
+├── notebooks/analysis.ipynb   # Step-by-step walkthrough using the package, with outputs
 ├── pyproject.toml
 └── requirements.txt
 ```
 
-Run the checks locally with `pytest` and `ruff check src tests`.
+Run the checks locally with `pytest` and `ruff check src tests notebooks`.
 
 ## Changes from the original notebook
 
-The notebook in `notebooks/` is kept for reference. The package fixes these
-problems in it:
+The project started as a single notebook. Its code is in the git history
+(`git show 4982c6e:final.ipynb`). [`notebooks/analysis.ipynb`](notebooks/analysis.ipynb)
+now runs the package step by step instead. The package fixes these problems
+in the original:
 
 - **Crash.** `gaussian_kde` was never imported, so the run stopped before the
   regression plot and the tree plot.
