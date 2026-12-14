@@ -14,9 +14,14 @@ API (Copernicus CAMS), whose global history starts in mid-2022. Columns are
 written with the same unit-bearing names as the original dataset, so the
 files load through the normal pipeline.
 
-Instantaneous irradiance variables are requested so that irradiance and the
-weather variables refer to the same moment. Hour-averaged irradiance would be
-offset by half an hour.
+Irradiance uses the plain hourly variables, not the ``*_instant`` ones. On
+ERA5 the plain values are centred on their timestamps: their daily centre
+matches computed solar noon within a few minutes in every season. Open-Meteo
+derives the ``*_instant`` values from them, and those peak about 25 minutes
+before solar noon, which would misalign irradiance with the weather variables
+and the solar geometry. After every download, ``solar_noon_offset_minutes``
+measures the alignment and a warning is logged if it is off by more than
+``MAX_NOON_OFFSET_MINUTES``.
 
 Data: Open-Meteo (CC BY 4.0), containing modified Copernicus Climate Change
 Service (ERA5) and Copernicus Atmosphere Monitoring Service (CAMS) information.
@@ -34,16 +39,22 @@ from datetime import date
 
 import pandas as pd
 
+from solar_irradiance.config import Location
+from solar_irradiance.location import solar_noon_offset_minutes
+
 logger = logging.getLogger(__name__)
+
+MAX_NOON_OFFSET_MINUTES = 10.0
+GHI_COLUMN = "GlobalHorizontalIrradiance(GHI)(W/m²)"
 
 ARCHIVE_URL = "https://archive-api.open-meteo.com/v1/archive"
 AIR_QUALITY_URL = "https://air-quality-api.open-meteo.com/v1/air-quality"
 
 # Open-Meteo variable -> column name in the original dataset schema
 WEATHER_VARIABLES: dict[str, str] = {
-    "shortwave_radiation_instant": "GlobalHorizontalIrradiance(GHI)(W/m²)",
-    "direct_normal_irradiance_instant": "DirectNormalIrradiance(DNI)(W/m²)",
-    "diffuse_radiation_instant": "DiffuseHorizontalIrradiance(DIF)(W/m²)",
+    "shortwave_radiation": "GlobalHorizontalIrradiance(GHI)(W/m²)",
+    "direct_normal_irradiance": "DirectNormalIrradiance(DNI)(W/m²)",
+    "diffuse_radiation": "DiffuseHorizontalIrradiance(DIF)(W/m²)",
     "temperature_2m": "AmbientTemperature(°C)",
     "relative_humidity_2m": "RelativeHumidity(%)",
     "wind_speed_10m": "WindSpeed(m/s)",
@@ -93,6 +104,7 @@ def _fetch(
     hourly = payload["hourly"]
     frame = pd.DataFrame({name: hourly[var] for var, name in variables.items()})
     frame.index = pd.to_datetime(hourly["time"])
+    frame.attrs["utc_offset_hours"] = payload.get("utc_offset_seconds", 0) / 3600.0
     return frame
 
 
@@ -153,4 +165,16 @@ def download_open_meteo(
     missing = missing[missing > 0.05]
     if not missing.empty:
         logger.warning("columns with >5%% missing values: %s", missing.round(3).to_dict())
+
+    site = Location(latitude, longitude, frames[0].attrs.get("utc_offset_hours", 0.0))
+    offset = solar_noon_offset_minutes(pd.Series(ts), out[GHI_COLUMN].to_numpy(), site)
+    if offset is not None:
+        if abs(offset) > MAX_NOON_OFFSET_MINUTES:
+            logger.warning(
+                "irradiance peaks %+.0f min from computed solar noon: its timestamps may "
+                "not match the weather variables",
+                offset,
+            )
+        else:
+            logger.info("irradiance is aligned with solar noon (%+.1f min)", offset)
     return out

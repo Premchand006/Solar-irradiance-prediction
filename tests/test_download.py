@@ -1,11 +1,14 @@
 from __future__ import annotations
 
+import logging
 from datetime import date
 
 import pandas as pd
+import pytest
 
 from solar_irradiance import download
 from solar_irradiance.data import TARGET, normalise_columns
+from solar_irradiance.solar import cos_solar_zenith
 
 
 def _fake_get_json(url: str, params: dict[str, str], retries: int = 4) -> dict:
@@ -44,3 +47,33 @@ def test_archive_requests_are_pinned_to_era5(monkeypatch):
     air = [p for u, p in seen if u == download.AIR_QUALITY_URL]
     assert archive and all(p["models"] == "era5" for p in archive)
     assert air and all("models" not in p for p in air)
+    # plain irradiance variables: Open-Meteo's *_instant ones peak ~25 min early
+    assert all("_instant" not in p["hourly"] for p in archive)
+
+
+def _clear_sky_get_json(shift_minutes: float):
+    """Fake archive whose GHI follows the sun at the site, displaced in time."""
+
+    def fake(url: str, params: dict[str, str], retries: int = 4) -> dict:
+        payload = _fake_get_json(url, params, retries)
+        times = pd.DatetimeIndex(payload["hourly"]["time"])
+        cosz = cos_solar_zenith(
+            times + pd.Timedelta(minutes=-shift_minutes),
+            float(params["latitude"]),
+            float(params["longitude"]),
+            5.5,
+        )
+        if "shortwave_radiation" in params["hourly"]:
+            payload["hourly"]["shortwave_radiation"] = (1000 * cosz.clip(0)).tolist()
+        return {**payload, "utc_offset_seconds": 19800}
+
+    return fake
+
+
+@pytest.mark.parametrize(("shift", "warned"), [(0, False), (-25, True)])
+def test_download_warns_when_irradiance_is_off_solar_noon(monkeypatch, caplog, shift, warned):
+    monkeypatch.setattr(download, "_get_json", _clear_sky_get_json(shift))
+    with caplog.at_level(logging.INFO, logger=download.__name__):
+        download.download_open_meteo(27.54, 71.92, date(2024, 3, 1), date(2024, 3, 21))
+    assert ("solar noon:" in caplog.text) is warned
+    assert ("aligned with solar noon" in caplog.text) is not warned

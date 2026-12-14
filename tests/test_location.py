@@ -2,8 +2,9 @@ from __future__ import annotations
 
 import pytest
 
-from solar_irradiance.data import load_dataset
-from solar_irradiance.location import infer_location
+from solar_irradiance.config import Location
+from solar_irradiance.data import TARGET, TIMESTAMP, load_dataset
+from solar_irradiance.location import infer_location, solar_noon_offset_minutes
 from solar_irradiance.synthetic import make_synthetic_dataset
 
 
@@ -34,6 +35,21 @@ def test_location_from_hourly_samples(tmp_path):
     assert estimate is not None
     assert estimate.location.latitude == pytest.approx(40.0, abs=1.5)
     assert estimate.location.longitude == pytest.approx(0.0, abs=0.75)
+
+
+@pytest.mark.parametrize("shift_steps", [0, -2, 4])
+def test_solar_noon_offset_measures_misaligned_irradiance(tmp_path, shift_steps):
+    site = Location(27.5, 71.9, 5.5)
+    df = make_synthetic_dataset(
+        "2021-03-01", 60, latitude=site.latitude, longitude=site.longitude, utc_offset=5.5, seed=2
+    )
+    path = tmp_path / "site.csv"
+    df.to_csv(path, index=False)
+    data = load_dataset(path)
+    # move GHI by whole 15-minute steps: negative = it peaks early
+    ghi = data[TARGET].shift(shift_steps).fillna(0.0).to_numpy()
+    offset = solar_noon_offset_minutes(data[TIMESTAMP], ghi, site)
+    assert offset == pytest.approx(15 * shift_steps, abs=3.0)
 
 
 def test_too_little_data_returns_none(tmp_path):

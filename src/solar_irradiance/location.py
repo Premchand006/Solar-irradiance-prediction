@@ -161,3 +161,21 @@ def infer_location(df: pd.DataFrame) -> LocationEstimate | None:
         return None
     logger.info("inferred site location: %s", estimate.describe())
     return estimate
+
+
+def solar_noon_offset_minutes(
+    timestamps: pd.Series, ghi: np.ndarray, location: Location
+) -> float | None:
+    """Median minutes by which the irradiance's daily centre follows solar noon.
+
+    Solar noon is computed for ``location``. A value near zero means the
+    irradiance is aligned with its timestamps. Negative means it peaks early.
+    Returns ``None`` with fewer than a week of usable days.
+    """
+    ts = pd.Series(pd.to_datetime(timestamps)).reset_index(drop=True)
+    per_day = _daily_table(ts, np.asarray(ghi, dtype=float))
+    if len(per_day) < 7:
+        return None
+    eot = _equation_of_time_minutes(pd.DatetimeIndex(per_day.index))
+    noon = 12.0 + location.utc_offset - location.longitude / 15.0 - eot / 60.0
+    return float(np.median(per_day["noon"].to_numpy() - noon)) * 60.0
