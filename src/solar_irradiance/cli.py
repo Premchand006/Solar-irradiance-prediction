@@ -1,4 +1,4 @@
-"""Command-line interface: ``solar-irradiance {train,predict,make-synthetic}``."""
+"""Command-line interface: ``solar-irradiance {train,predict,make-synthetic,download}``."""
 
 from __future__ import annotations
 
@@ -10,8 +10,6 @@ from datetime import date
 from pathlib import Path
 
 import matplotlib
-
-matplotlib.use("Agg")  # headless: figures are written to disk, never shown
 
 from solar_irradiance.config import Location, PipelineConfig, SearchConfig
 
@@ -243,6 +241,9 @@ def _download(args: argparse.Namespace) -> None:
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
+    # Headless: figures are written to disk, never shown. Set here, not at import,
+    # so importing the package (e.g. in a notebook) keeps the caller's backend.
+    matplotlib.use("Agg")
     logging.basicConfig(
         level=logging.DEBUG if args.verbose else logging.INFO,
         format="%(asctime)s %(levelname)-7s %(name)s: %(message)s",
