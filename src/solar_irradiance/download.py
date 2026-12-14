@@ -14,14 +14,17 @@ API (Copernicus CAMS), whose global history starts in mid-2022. Columns are
 written with the same unit-bearing names as the original dataset, so the
 files load through the normal pipeline.
 
-Irradiance uses the plain hourly variables, not the ``*_instant`` ones. On
-ERA5 the plain values are centred on their timestamps: their daily centre
-matches computed solar noon within a few minutes in every season. Open-Meteo
-derives the ``*_instant`` values from them, and those peak about 25 minutes
-before solar noon, which would misalign irradiance with the weather variables
-and the solar geometry. After every download, ``solar_noon_offset_minutes``
-measures the alignment and a warning is logged if it is off by more than
-``MAX_NOON_OFFSET_MINUTES``.
+Timing. Every variable is requested in UTC, where each value belongs to an
+exact UTC hour, and timestamps are then converted to the site's local
+*standard* time (no daylight saving). In a half-hour time zone such as IST
+(UTC+5:30), the local timestamps therefore fall at half past the hour.
+Requesting the local zone from Open-Meteo instead would label every value
+30 minutes earlier than the moment it describes. Irradiance uses the
+``*_instant`` variables, which refer to the same moment as the weather
+variables. The plain irradiance variables are means over the preceding hour
+and peak about 30 minutes after solar noon. After every download,
+``solar_noon_offset_minutes`` measures the alignment, and a warning is logged
+if it is off by more than ``MAX_NOON_OFFSET_MINUTES``.
 
 Data: Open-Meteo (CC BY 4.0), containing modified Copernicus Climate Change
 Service (ERA5) and Copernicus Atmosphere Monitoring Service (CAMS) information.
@@ -35,7 +38,8 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from datetime import date
+from datetime import date, datetime, timedelta
+from zoneinfo import ZoneInfo
 
 import pandas as pd
 
@@ -52,9 +56,9 @@ AIR_QUALITY_URL = "https://air-quality-api.open-meteo.com/v1/air-quality"
 
 # Open-Meteo variable -> column name in the original dataset schema
 WEATHER_VARIABLES: dict[str, str] = {
-    "shortwave_radiation": "GlobalHorizontalIrradiance(GHI)(W/m²)",
-    "direct_normal_irradiance": "DirectNormalIrradiance(DNI)(W/m²)",
-    "diffuse_radiation": "DiffuseHorizontalIrradiance(DIF)(W/m²)",
+    "shortwave_radiation_instant": GHI_COLUMN,
+    "direct_normal_irradiance_instant": "DirectNormalIrradiance(DNI)(W/m²)",
+    "diffuse_radiation_instant": "DiffuseHorizontalIrradiance(DIF)(W/m²)",
     "temperature_2m": "AmbientTemperature(°C)",
     "relative_humidity_2m": "RelativeHumidity(%)",
     "wind_speed_10m": "WindSpeed(m/s)",
@@ -104,8 +108,32 @@ def _fetch(
     hourly = payload["hourly"]
     frame = pd.DataFrame({name: hourly[var] for var, name in variables.items()})
     frame.index = pd.to_datetime(hourly["time"])
-    frame.attrs["utc_offset_hours"] = payload.get("utc_offset_seconds", 0) / 3600.0
     return frame
+
+
+def standard_utc_offset_hours(timezone: str, year: int) -> float:
+    """UTC offset of an IANA ``timezone`` without daylight saving, in hours."""
+    moment = datetime(year, 1, 15, 12, tzinfo=ZoneInfo(timezone))
+    return (moment.utcoffset() - moment.dst()).total_seconds() / 3600.0
+
+
+def _resolve_timezone(latitude: float, longitude: float, timezone: str, model: str) -> str:
+    """IANA zone name; ``auto`` asks Open-Meteo for the site's zone."""
+    if timezone != "auto":
+        return timezone
+    payload = _get_json(
+        ARCHIVE_URL,
+        {
+            "latitude": f"{latitude}",
+            "longitude": f"{longitude}",
+            "start_date": "2020-01-01",
+            "end_date": "2020-01-01",
+            "hourly": "temperature_2m",
+            "timezone": "auto",
+            "models": model,
+        },
+    )
+    return payload["timezone"]
 
 
 def _year_chunks(start: date, end: date) -> list[tuple[date, date]]:
@@ -128,27 +156,36 @@ def download_open_meteo(
     """Hourly weather, irradiance and particulate matter for one site.
 
     ``model`` selects the archive model (default ``era5``; see the module
-    docstring for why not Open-Meteo's best match). Timestamps are local
-    standard time of ``timezone``. Use a zone without
-    daylight-saving time, or the timestamps will jump twice a year.
+    docstring for why not Open-Meteo's best match). Data are fetched in UTC and
+    timestamped in the local *standard* time of ``timezone`` (daylight saving
+    is ignored), covering local dates ``start`` to ``end``.
     """
+    zone = _resolve_timezone(latitude, longitude, timezone, model)
+    utc_offset = standard_utc_offset_hours(zone, start.year)
+    logger.info("local standard time of %s is UTC%+g", zone, utc_offset)
+
+    # local dates span parts of the neighbouring UTC dates
+    one_day = timedelta(days=1)
     frames = []
-    for chunk_start, chunk_end in _year_chunks(start, end):
+    for chunk_start, chunk_end in _year_chunks(start - one_day, end + one_day):
         common = {
             "latitude": f"{latitude}",
             "longitude": f"{longitude}",
             "start_date": chunk_start.isoformat(),
             "end_date": chunk_end.isoformat(),
-            "timezone": timezone,
+            "timezone": "GMT",
             "wind_speed_unit": "ms",
         }
-        logger.info("downloading %s .. %s", chunk_start, chunk_end)
+        logger.info("downloading %s .. %s (UTC)", chunk_start, chunk_end)
         weather = _fetch(ARCHIVE_URL, WEATHER_VARIABLES, common, models=model)
         air = _fetch(AIR_QUALITY_URL, AIR_QUALITY_VARIABLES, common)
         frames.append(weather.join(air, how="left"))
 
     data = pd.concat(frames).sort_index()
     data = data[~data.index.duplicated(keep="first")]
+    data.index = data.index + pd.Timedelta(hours=utc_offset)
+    in_range = (data.index >= pd.Timestamp(start)) & (data.index < pd.Timestamp(end + one_day))
+    data = data[in_range]
     ts = data.index
     out = pd.DataFrame(
         {
@@ -166,7 +203,7 @@ def download_open_meteo(
     if not missing.empty:
         logger.warning("columns with >5%% missing values: %s", missing.round(3).to_dict())
 
-    site = Location(latitude, longitude, frames[0].attrs.get("utc_offset_hours", 0.0))
+    site = Location(latitude, longitude, utc_offset)
     offset = solar_noon_offset_minutes(pd.Series(ts), out[GHI_COLUMN].to_numpy(), site)
     if offset is not None:
         if abs(offset) > MAX_NOON_OFFSET_MINUTES:

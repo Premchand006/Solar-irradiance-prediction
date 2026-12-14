@@ -109,7 +109,7 @@ def _add_download_parser(sub: argparse._SubParsersAction) -> None:
     p.add_argument(
         "--timezone",
         default="Asia/Kolkata",
-        help="IANA zone without daylight saving, for local standard time",
+        help="IANA zone of the site; timestamps use its standard time (no daylight saving)",
     )
     p.add_argument("--start", type=date.fromisoformat, default=date(2022, 9, 1))
     p.add_argument(
