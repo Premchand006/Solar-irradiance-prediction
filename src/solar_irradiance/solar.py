@@ -22,6 +22,18 @@ def cos_solar_zenith(
 
     Negative values mean the sun is below the horizon.
     """
+    declination, hour_angle = declination_and_hour_angle(timestamps, longitude, utc_offset)
+    lat = np.deg2rad(latitude)
+    cos_zenith = np.sin(lat) * np.sin(declination) + np.cos(lat) * np.cos(declination) * np.cos(
+        hour_angle
+    )
+    return np.clip(cos_zenith, -1.0, 1.0)
+
+
+def declination_and_hour_angle(
+    timestamps: pd.Series | pd.DatetimeIndex, longitude: float, utc_offset: float = 0.0
+) -> tuple[np.ndarray, np.ndarray]:
+    """Solar declination and hour angle in radians for local-standard-time timestamps."""
     ts = pd.DatetimeIndex(timestamps)
     hours = ts.hour.to_numpy() + ts.minute.to_numpy() / 60.0 + ts.second.to_numpy() / 3600.0
     doy = ts.dayofyear.to_numpy()
@@ -46,12 +58,7 @@ def cos_solar_zenith(
     )
 
     true_solar_minutes = hours * 60.0 + eq_time + 4.0 * longitude - 60.0 * utc_offset
-    hour_angle = np.deg2rad(true_solar_minutes / 4.0 - 180.0)
-    lat = np.deg2rad(latitude)
-    cos_zenith = np.sin(lat) * np.sin(declination) + np.cos(lat) * np.cos(declination) * np.cos(
-        hour_angle
-    )
-    return np.clip(cos_zenith, -1.0, 1.0)
+    return declination, np.deg2rad(true_solar_minutes / 4.0 - 180.0)
 
 
 def clear_sky_ghi(cos_zenith: np.ndarray) -> np.ndarray:

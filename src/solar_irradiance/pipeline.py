@@ -95,6 +95,10 @@ def run_pipeline(config: PipelineConfig) -> dict[str, Any]:
             location_info = {
                 "source": "inferred",
                 **asdict(location),
+                "latitude_method": estimate.latitude_method,
+                "closure_cos_zenith_rmse": (
+                    round(estimate.closure_rmse, 4) if estimate.closure_rmse is not None else None
+                ),
                 "daylength_fit_rmse_minutes": round(estimate.daylength_rmse_minutes, 2),
                 "daylight_elevation_threshold_deg": estimate.elevation_threshold_deg,
                 "n_days": estimate.n_days,

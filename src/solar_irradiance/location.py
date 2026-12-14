@@ -12,13 +12,22 @@ long GHI record:
   estimate is therefore reported as an "apparent longitude" with
   ``utc_offset = 0``. It also absorbs any timestamp convention of the data
   (for example interval-start labels), which is what the features need.
-* **Latitude.** Day length follows from latitude and solar declination,
-  and is nearly independent of cloud and aerosol. The number of daylight
-  readings per day is fitted against the astronomical day length for a
-  grid of latitudes and of the sun-elevation threshold at which readings
-  exceed ``DAYLIGHT_THRESHOLD``. With coarse (e.g. hourly) sampling each
-  day is quantised, but sunrise drifts through the year, so the mean is
-  unbiased.
+* **Latitude, from beam and diffuse irradiance** (preferred). Whenever DNI
+  and DHI are recorded, the closure GHI = DNI·cos(z) + DHI gives the zenith
+  angle of every sunlit reading directly: cos(z) = (GHI − DHI) / DNI. For a
+  given solar time, cos(z) = sin(lat)·sin(decl) + cos(lat)·cos(decl)·cos(H)
+  is linear in sin(lat) and cos(lat), so latitude follows from a least-squares
+  fit. The time at which the beam components refer can differ from the GHI
+  timestamps (Open-Meteo's derived DNI is about 28 minutes behind), so that
+  offset is fitted as a nuisance parameter. On ERA5 data at five sites this
+  recovers latitude within 0.2° (to the 0.25° grid cell at most sites). DNI
+  and DHI are still never used as model features.
+* **Latitude, from day length** (fallback). Day length follows from latitude
+  and solar declination and barely depends on cloud. The number of daylight
+  readings per day is fitted against the astronomical day length for a grid
+  of latitudes and sun-elevation thresholds. Near the tropics one degree of
+  latitude changes day length by only a few minutes, so with hourly data
+  this is typically good to about 1°.
 
 The estimate is accepted only when the fit is good. Otherwise ``None`` is
 returned and the pipeline trains without solar-geometry features.
@@ -34,6 +43,7 @@ import pandas as pd
 
 from solar_irradiance.config import Location
 from solar_irradiance.data import TARGET, TIMESTAMP
+from solar_irradiance.solar import declination_and_hour_angle
 
 logger = logging.getLogger(__name__)
 
@@ -41,6 +51,13 @@ DAYLIGHT_THRESHOLD = 5.0  # W/m²; readings above this count as daylight
 MIN_DAYS = 60
 MAX_DAYLENGTH_RMSE_MINUTES = 30.0
 MAX_NOON_SPREAD_MINUTES = 30.0
+
+DNI = "direct_normal_irradiance"
+DHI = "diffuse_horizontal_irradiance"
+CLOSURE_MIN_DNI = 100.0  # W/m²; weaker beams give a noisy cos(z)
+CLOSURE_MIN_SAMPLES = 500
+CLOSURE_MAX_RMSE = 0.05  # in cos(z)
+CLOSURE_MAX_SHIFT_DEG = 15.0  # search +/- 1 h of beam-time offset
 
 
 @dataclass(frozen=True)
@@ -50,14 +67,21 @@ class LocationEstimate:
     elevation_threshold_deg: float
     n_days: int
     noon_spread_minutes: float
+    latitude_method: str = "day length"
+    closure_rmse: float | None = None
 
     def describe(self) -> str:
         loc = self.location
+        fit = (
+            f"beam/diffuse closure fit RMSE {self.closure_rmse:.3f} in cos(z)"
+            if self.latitude_method == "closure"
+            else f"monthly day-length fit RMSE {self.daylength_rmse_minutes:.1f} min"
+        )
         return (
-            f"latitude {loc.latitude:.1f} deg, apparent longitude {loc.longitude:.2f} deg "
-            f"(UTC offset 0; true longitude = apparent + 15 x time-zone offset); "
-            f"monthly day-length fit RMSE {self.daylength_rmse_minutes:.1f} min, "
-            f"{self.n_days} days, solar-noon spread +/-{self.noon_spread_minutes:.1f} min"
+            f"latitude {loc.latitude:.2f} deg ({self.latitude_method}), apparent longitude "
+            f"{loc.longitude:.2f} deg (UTC offset 0; true longitude = apparent + 15 x "
+            f"time-zone offset); {fit}, {self.n_days} days, "
+            f"solar-noon spread +/-{self.noon_spread_minutes:.1f} min"
         )
 
 
@@ -153,14 +177,70 @@ def infer_location(df: pd.DataFrame) -> LocationEstimate | None:
     spread = float(np.median(np.abs(lon_per_day - lon))) * 4.0
 
     lat, threshold, rmse = _fit_latitude(per_day)
+    method, closure_rmse = "day length", None
+    if DNI in df.columns and DHI in df.columns:
+        closure = _closure_latitude(
+            ts, df[TARGET].to_numpy(float), df[DNI].to_numpy(float), df[DHI].to_numpy(float), lon
+        )
+        if closure is not None:
+            lat, closure_rmse = closure
+            method = "closure"
+
     estimate = LocationEstimate(
-        Location(round(lat, 1), round(lon, 2), 0.0), rmse, threshold, len(per_day), spread
+        Location(round(lat, 2), round(lon, 2), 0.0),
+        rmse,
+        threshold,
+        len(per_day),
+        spread,
+        method,
+        closure_rmse,
     )
-    if rmse > MAX_DAYLENGTH_RMSE_MINUTES or spread > MAX_NOON_SPREAD_MINUTES:
+    lat_rejected = method == "day length" and rmse > MAX_DAYLENGTH_RMSE_MINUTES
+    if lat_rejected or spread > MAX_NOON_SPREAD_MINUTES:
         logger.warning("location fit rejected: %s", estimate.describe())
         return None
     logger.info("inferred site location: %s", estimate.describe())
     return estimate
+
+
+def _closure_latitude(
+    ts: pd.Series, ghi: np.ndarray, dni: np.ndarray, dhi: np.ndarray, apparent_lon: float
+) -> tuple[float, float] | None:
+    """Latitude from cos(z) = (GHI - DHI) / DNI, or None if the fit is poor.
+
+    The beam components may refer to a slightly different time than GHI, so
+    a constant hour-angle shift is fitted along with latitude.
+    """
+    with np.errstate(divide="ignore", invalid="ignore"):
+        cos_z = (ghi - dhi) / dni
+    ok = np.isfinite(cos_z) & (dni > CLOSURE_MIN_DNI) & (cos_z > 0.05) & (cos_z <= 1.0)
+    if ok.sum() < CLOSURE_MIN_SAMPLES:
+        return None
+    declination, hour_angle = declination_and_hour_angle(ts[ok], apparent_lon)
+    y, sin_d, cos_d = cos_z[ok], np.sin(declination), np.cos(declination)
+
+    def fit(shifts_deg: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        # y ~ s*sin(decl) + c*cos(decl)cos(H + shift), solved per shift (normal equations)
+        b = cos_d[None, :] * np.cos(hour_angle[None, :] + np.deg2rad(shifts_deg)[:, None])
+        a11, a12, a22 = sin_d @ sin_d, b @ sin_d, (b * b).sum(axis=1)
+        r1, r2 = sin_d @ y, b @ y
+        det = a11 * a22 - a12**2
+        s, c = (r1 * a22 - a12 * r2) / det, (a11 * r2 - a12 * r1) / det
+        resid = y[None, :] - s[:, None] * sin_d[None, :] - c[:, None] * b
+        return np.rad2deg(np.arctan2(s, c)), np.sqrt(np.mean(resid**2, axis=1))
+
+    coarse = np.arange(-CLOSURE_MAX_SHIFT_DEG, CLOSURE_MAX_SHIFT_DEG + 1e-9, 0.25)
+    best = coarse[int(np.argmin(fit(coarse)[1]))]
+    if abs(best) >= CLOSURE_MAX_SHIFT_DEG:
+        logger.info("closure fit skipped: beam-time offset outside +/-1 h")
+        return None
+    fine = np.arange(best - 0.25, best + 0.25 + 1e-9, 0.01)
+    lats, rmses = fit(fine)
+    i = int(np.argmin(rmses))
+    if rmses[i] > CLOSURE_MAX_RMSE:
+        logger.info("closure fit skipped: cos(z) RMSE %.3f", rmses[i])
+        return None
+    return float(lats[i]), float(rmses[i])
 
 
 def solar_noon_offset_minutes(

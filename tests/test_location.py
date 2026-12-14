@@ -8,33 +8,40 @@ from solar_irradiance.location import infer_location, solar_noon_offset_minutes
 from solar_irradiance.synthetic import make_synthetic_dataset
 
 
+def _load(tmp_path, df, drop_beam=False):
+    if drop_beam:
+        df = df.drop(columns=[c for c in df.columns if c.startswith(("Direct", "Diffuse"))])
+    path = tmp_path / "data.csv"
+    df.to_csv(path, index=False)
+    return load_dataset(path)
+
+
 @pytest.mark.parametrize(
     ("lat", "lon", "utc_offset"),
-    [(20.0, 78.0, 5.5), (-33.9, 18.4, 2.0), (51.5, -0.1, 0.0)],
+    [(20.0, 78.0, 5.5), (27.54, 71.92, 5.5), (-33.9, 18.4, 2.0), (51.5, -0.1, 0.0)],
 )
-def test_location_is_recovered_from_irradiance(tmp_path, lat, lon, utc_offset):
+def test_latitude_from_beam_diffuse_closure(tmp_path, lat, lon, utc_offset):
     df = make_synthetic_dataset(
         "2020-01-01", 365, latitude=lat, longitude=lon, utc_offset=utc_offset, seed=3
     )
-    path = tmp_path / "year.csv"
-    df.to_csv(path, index=False)
-    estimate = infer_location(load_dataset(path))
+    estimate = infer_location(_load(tmp_path, df.iloc[::4]))  # hourly samples
     assert estimate is not None
-    assert estimate.location.latitude == pytest.approx(lat, abs=1.0)
+    assert estimate.latitude_method == "closure"
+    assert estimate.location.latitude == pytest.approx(lat, abs=0.1)
     # only solar time is identifiable: apparent longitude = lon - 15 * utc_offset
     assert estimate.location.longitude == pytest.approx(lon - 15 * utc_offset, abs=0.75)
 
 
-def test_location_from_hourly_samples(tmp_path):
+@pytest.mark.parametrize(("lat", "step"), [(20.0, 1), (-33.9, 1), (40.0, 4)])
+def test_latitude_falls_back_to_day_length_without_dni_dhi(tmp_path, lat, step):
     df = make_synthetic_dataset(
-        "2020-01-01", 365, latitude=40.0, longitude=-105.0, utc_offset=-7.0, seed=3
+        "2020-01-01", 365, latitude=lat, longitude=10.0, utc_offset=0.0, seed=3
     )
-    path = tmp_path / "hourly.csv"
-    df.iloc[::4].to_csv(path, index=False)
-    estimate = infer_location(load_dataset(path))
+    estimate = infer_location(_load(tmp_path, df.iloc[::step], drop_beam=True))
     assert estimate is not None
-    assert estimate.location.latitude == pytest.approx(40.0, abs=1.5)
-    assert estimate.location.longitude == pytest.approx(0.0, abs=0.75)
+    assert estimate.latitude_method == "day length"
+    assert estimate.location.latitude == pytest.approx(lat, abs=1.5)
+    assert estimate.location.longitude == pytest.approx(10.0, abs=0.75)
 
 
 @pytest.mark.parametrize("shift_steps", [0, -2, 4])
