@@ -233,18 +233,15 @@ is −1.4 W/m², and the fit of predicted against measured has a slope of 0.992.
 ### What each change contributed
 
 Each row adds one change to the row above. All rows use the same test year,
-the same search budget and seed, and consistent ERA5 data. They were measured
-on the earlier download, whose irradiance peaked 25 minutes early (see
-[Dataset](#dataset)). On the aligned data, the final model scores 33.01 /
-18.97 / −7.3, which is no material change, because the inferred location had
-absorbed the offset.
+the same search budget and seed, and the same ERA5 download as the results
+above. The final row matches the pipeline run to within 0.05 W/m².
 
 | Model | Daytime RMSE | Daytime MAE | Bias where GHI ≥ 600 W/m² |
 | --- | ---: | ---: | ---: |
-| Previous model (GHI target, season ids, PM, no clouds) | 50.70 | 31.32 | −24.8 |
-| + clear-sky-index target, trailing weather, no PM, no season ids | 46.63 | 27.92 | −19.0 |
-| + cloud cover | 34.47 | 19.52 | −10.2 |
-| + column water vapour and dew point (final) | **32.50** | **18.11** | **−7.3** |
+| Previous model (GHI target, season ids, PM, no clouds) | 51.71 | 31.76 | −25.2 |
+| + clear-sky-index target, trailing weather, no PM, no season ids | 47.40 | 28.89 | −20.1 |
+| + cloud cover | 34.75 | 20.28 | −10.2 |
+| + column water vapour and dew point (final) | **33.02** | **19.02** | **−7.3** |
 
 - **Peak under-prediction.** The −39 W/m² bias in the first version had two
   causes. The first was a model upgrade inside the default data source (see
